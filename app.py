@@ -26,6 +26,28 @@ def h(value: object) -> str:
     return html.escape(str(value))
 
 
+def pick_directory(initial_path: str) -> str:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise RelayError("The folder picker requires tkinter; enter the repository path manually.") from exc
+
+    try:
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            initial_dir = initial_path if os.path.isdir(initial_path) else DEFAULT_REPO
+            return filedialog.askdirectory(
+                parent=root, title="Select repository folder", initialdir=initial_dir
+            )
+        finally:
+            root.destroy()
+    except tk.TclError as exc:
+        raise RelayError(f"Could not open the folder picker: {exc}. Enter the path manually.") from exc
+
+
 def layout(title: str, body: str) -> str:
     return f"""<!doctype html>
 <html lang="en">
@@ -46,6 +68,8 @@ def layout(title: str, body: str) -> str:
     input[type=submit].primary, button.primary {{ background:var(--accent); color:white; border-color:var(--accent) }}
     button.danger {{ color:var(--danger); border-color:#ff8182 }}
     .row {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap }}
+    .path-row {{ flex-wrap:nowrap }}
+    .path-row input {{ flex:1; min-width:0 }}
     pre {{ white-space:pre-wrap; overflow-wrap:anywhere; background:#f6f8fa; border:1px solid var(--border); border-radius:6px; padding:12px; max-height:420px; overflow:auto }}
     .prompt {{ min-height:420px }}
     .error {{ color:var(--danger) }}
@@ -81,6 +105,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Location", location)
         self.end_headers()
 
+    def send_json(self, value: dict[str, str], status: HTTPStatus = HTTPStatus.OK) -> None:
+        data = json.dumps(value).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def post_values(self) -> dict[str, str]:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
@@ -99,6 +131,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/pick-directory":
+            self.handle_pick_directory()
+            return
         values = self.post_values()
         try:
             if parsed.path == "/start":
@@ -147,14 +182,35 @@ class Handler(BaseHTTPRequestHandler):
         except (RelayError, KeyError, json.JSONDecodeError) as exc:
             self.send_html(f'<div class="card error"><h2>Operation failed</h2><pre>{h(exc)}</pre><p><a href="/">Back</a></p></div>', HTTPStatus.BAD_REQUEST)
 
+    def handle_pick_directory(self) -> None:
+        if self.headers.get_content_type() != "application/json":
+            self.send_json({"error": "Expected a JSON request."}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 65536:
+                raise ValueError("Invalid request length.")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
+                raise ValueError("Expected a path string.")
+            path = pick_directory(payload["path"])
+        except (ValueError, UnicodeDecodeError, RelayError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json({"path": path})
+
     def render_index(self) -> None:
         body = f"""
 <div class="card">
   <h1>Relay</h1>
   <p>Local LLM coding-agent harness. No API keys or external services are used.</p>
   <form method="post" action="/start">
-    <label>Repository path</label>
-    <input name="repo" value="{e(DEFAULT_REPO)}" required>
+    <label for="repo">Repository path</label>
+    <div class="row path-row">
+      <input id="repo" name="repo" value="{e(DEFAULT_REPO)}" required>
+      <button id="browse" type="button">Browse...</button>
+    </div>
+    <p id="picker-error" class="error" role="alert"></p>
     <br><br>
     <label>Coding task</label>
     <textarea name="task" placeholder="Describe the change, constraints, and expected validation." required></textarea>
@@ -162,6 +218,29 @@ class Handler(BaseHTTPRequestHandler):
     <input class="primary" type="submit" value="Start session">
   </form>
 </div>
+<script>
+  const browse = document.getElementById("browse");
+  const repo = document.getElementById("repo");
+  const pickerError = document.getElementById("picker-error");
+  browse.addEventListener("click", async () => {{
+    browse.disabled = true;
+    pickerError.textContent = "";
+    try {{
+      const response = await fetch("/pick-directory", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ path: repo.value }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Folder picker failed.");
+      if (result.path) repo.value = result.path;
+    }} catch (error) {{
+      pickerError.textContent = `Folder picker failed: ${{error.message}}`;
+    }} finally {{
+      browse.disabled = false;
+    }}
+  }});
+</script>
 """
         self.send_html(body)
 

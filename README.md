@@ -19,7 +19,7 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 
 ## Workflow
 
-1. Enter a repository path and coding task.
+1. Enter a repository path or use **Browse...** to select a folder, then enter a coding task.
 2. Copy the generated prompt into the chatbot.
 3. Paste the chatbot response back into Relay.
 4. Relay executes file/directory requests and queues changes or commands.
@@ -28,6 +28,9 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 7. Copy the new prompt, which includes command results and iteration state.
 
 Relay never commits or pushes. Session state is stored outside the repository.
+
+The folder picker opens on the computer running Relay and requires Python's
+`tkinter` and a graphical desktop. Manual path entry remains available.
 
 ## Response protocol
 
