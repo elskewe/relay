@@ -24,7 +24,9 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 3. Paste the chatbot response back into Relay.
 4. Relay executes file/directory requests and queues changes or commands.
 5. Review diffs and approve changes before they are applied.
-6. Review commands and working directories, then approve execution.
+6. Review commands and working directories, then approve execution. Relay shows
+   commands grouped by round and summarizes the current round, including
+   whether all commands ran. Output appears when each command ends.
 7. Copy the follow-up message into the same chatbot conversation. It includes
    only new requested files, listings, command results, and change status—not
    the original instructions or earlier responses.
@@ -37,6 +39,8 @@ Relay never commits or pushes. Session state is stored outside the repository.
 
 The folder picker opens on the computer running Relay and requires Python's
 `tkinter` and a graphical desktop. Manual path entry remains available.
+Commands saved before round tracking was introduced appear under **Earlier
+commands (round unknown)** rather than being assigned a guessed round.
 
 ## Response protocol
 

@@ -5,13 +5,15 @@ import json
 import os
 import sys
 import tempfile
+import time
 import urllib.parse
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
-from relay_harness import CommandProposal, Harness, RelayError
+from relay_harness import CommandProposal, Harness, RelayError, Session
 
 
 DEFAULT_REPO = str(Path.cwd())
@@ -88,6 +90,74 @@ def layout(title: str, body: str) -> str:
 HARNESS = Harness(STATE_DIR)
 
 
+def next_step_for(session: Session) -> str:
+    if any(command.status == "running" for command in session.pending_commands):
+        return "A command is running. Wait for it to finish before sending the follow-up."
+    if session.pending_changes or any(command.status in ("pending", "interrupted") for command in session.pending_commands):
+        return "Review and approve the pending changes and commands below, then copy the updated follow-up."
+    if not session.iterations:
+        return "Copy the initial prompt into your chatbot, then paste its response below."
+    if not session.prompt:
+        return "No follow-up is needed. Review the chatbot's completion message below."
+    return "Copy the follow-up into the same chatbot conversation, then paste its response below."
+
+
+def command_status_text(command: CommandProposal) -> str:
+    if command.status == "running":
+        elapsed = max(0, int(time.time() - command.started_at)) if command.started_at is not None else 0
+        return f"Running ({elapsed}s elapsed). Output will appear when the command finishes."
+    if command.status == "interrupted":
+        return "Outcome unknown: Relay cannot confirm whether this command is still running."
+    if command.status == "executed" and command.result:
+        result = command.result
+        if result.get("started") is False:
+            return f"Could not start ({result['duration_seconds']}s)."
+        if result.get("started") is None and result["exit_code"] == -1:
+            return f"Failed or could not start (exit code -1, {result['duration_seconds']}s)."
+        outcome = "Succeeded" if result["exit_code"] == 0 else "Failed"
+        return f"{outcome} (exit code {result['exit_code']}, {result['duration_seconds']}s)."
+    return "Awaiting approval."
+
+
+def current_round_summary(session: Session) -> str:
+    if not session.iterations:
+        return "No commands in the current round."
+    round_number = session.iterations[-1].number
+    commands = [command for command in session.pending_commands if command.iteration_number == round_number]
+    if not commands:
+        return "No commands in the current round."
+
+    counts = {"succeeded": 0, "failed": 0, "could not start": 0,
+              "outcome unknown": 0, "running": 0, "awaiting approval": 0}
+    for command in commands:
+        result = command.result
+        if command.status == "running":
+            counts["running"] += 1
+        elif command.status == "pending":
+            counts["awaiting approval"] += 1
+        elif command.status != "executed" or result is None:
+            counts["outcome unknown"] += 1
+        elif result.get("started") is False:
+            counts["could not start"] += 1
+        elif result.get("started") is None and result["exit_code"] == -1:
+            counts["outcome unknown"] += 1
+        elif result["exit_code"] == 0:
+            counts["succeeded"] += 1
+        else:
+            counts["failed"] += 1
+
+    if counts["awaiting approval"] or counts["running"]:
+        headline = "Not all commands have finished."
+    elif counts["could not start"]:
+        headline = "Not all commands were started."
+    elif counts["outcome unknown"]:
+        headline = "Not all command outcomes are known."
+    else:
+        headline = "All commands in this round were executed."
+    breakdown = ", ".join(f"{count} {label}" for label, count in counts.items() if count)
+    return f"{headline} {len(commands)} total: {breakdown}."
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "RelayHarness/1.0"
 
@@ -108,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Location", location)
         self.end_headers()
 
-    def send_json(self, value: dict[str, str], status: HTTPStatus = HTTPStatus.OK) -> None:
+    def send_json(self, value: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
         data = json.dumps(value).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -129,6 +199,20 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/session":
             sid = urllib.parse.parse_qs(parsed.query).get("id", [""])[0]
             self.render_session(sid)
+            return
+        if parsed.path == "/command-status":
+            sid = urllib.parse.parse_qs(parsed.query).get("id", [""])[0]
+            try:
+                session = HARNESS.load(sid)
+                with HARNESS.lock:
+                    commands = [
+                        {"id": command.id, "status": command.status, "text": command_status_text(command)}
+                        for command in session.pending_commands
+                    ]
+                    summary = current_round_summary(session)
+                self.send_json({"commands": commands, "round_summary": summary})
+            except RelayError as exc:
+                self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -174,6 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                     id=str(uuid.uuid4()),
                     command=approved["command"],
                     cwd=approved["cwd"],
+                    iteration_number=session.iterations[-1].number if session.iterations else None,
                 )
                 session.pending_commands.append(proposal)
                 HARNESS.save(session)
@@ -282,26 +367,49 @@ class Handler(BaseHTTPRequestHandler):
             changes_html += "</div>"
 
         commands_html = ""
-        if session.pending_commands:
+        is_running = any(command.status == "running" for command in session.pending_commands)
+        if session.pending_commands or latest:
             commands_html = '<div class="card"><h2>Commands</h2>'
+            current_round = latest.number if latest else None
+            commands_html += f'<h3>Current round{f" ({current_round})" if current_round is not None else ""}</h3>'
+            commands_html += f'<p id="round-summary" role="status">{h(current_round_summary(session))}</p>'
+            grouped: dict[int | None, list[CommandProposal]] = {}
             for command in session.pending_commands:
-                if command.status == "executed" and command.result:
-                    result = command.result
+                grouped.setdefault(command.iteration_number, []).append(command)
+            rounds: list[int | None] = []
+            if current_round is not None:
+                rounds.append(current_round)
+            rounds.extend(sorted(
+                (number for number in grouped if number is not None and number != current_round),
+                reverse=True,
+            ))
+            if None in grouped:
+                rounds.append(None)
+            for number in rounds:
+                if number != current_round or number is None:
+                    heading = f"Round {number} (previous)" if number is not None else "Earlier commands (round unknown)"
+                    commands_html += f"<h3>{h(heading)}</h3>"
+                for command in grouped.get(number, []):
                     commands_html += f"""
-<h3>{h(command.command)}</h3>
-<p>Working directory: <code>{h(command.cwd)}</code> | Exit code: {result['exit_code']} | Duration: {result['duration_seconds']}s</p>
+<section data-command-id="{e(command.id)}" data-command-status="{e(command.status)}">
+<h4>{h(command.command)}</h4>
+<p>Working directory: <code>{h(command.cwd)}</code></p>
+<p class="command-status" role="status">{h(command_status_text(command))}</p>
+"""
+                    if command.status == "executed" and command.result:
+                        result = command.result
+                        commands_html += f"""
 <pre>STDOUT\n{h(result['stdout'])}\n\nSTDERR\n{h(result['stderr'])}</pre>
 """
-                else:
-                    commands_html += f"""
-<h3>{h(command.command)}</h3>
-<p>Working directory: <code>{h(command.cwd)}</code></p>
-<form method="post" action="/execute" class="row">
+                    elif command.status != "running":
+                        commands_html += f"""
+<form method="post" action="/execute" class="row command-form">
   <input type="hidden" name="session" value="{e(sid)}">
   <input type="hidden" name="proposal" value="{e(command.id)}">
-  <input class="primary" type="submit" value="Approve and execute">
+  <input class="primary" type="submit" value="{'Approve and retry' if command.status == 'interrupted' else 'Approve and execute'}" {'disabled' if is_running else ''}>
 </form>
 """
+                    commands_html += "</section>"
             commands_html += "</div>"
 
         approved_html = ""
@@ -329,15 +437,7 @@ class Handler(BaseHTTPRequestHandler):
 </form>
 """
 
-        pending_commands = any(command.status != "executed" for command in session.pending_commands)
-        if session.pending_changes or pending_commands:
-            next_step = "Review and approve the pending changes and commands below, then copy the updated follow-up."
-        elif not latest:
-            next_step = "Copy the initial prompt into your chatbot, then paste its response below."
-        elif not session.prompt:
-            next_step = "No follow-up is needed. Review the chatbot's completion message below."
-        else:
-            next_step = "Copy the follow-up into the same chatbot conversation, then paste its response below."
+        next_step = next_step_for(session)
 
         prompt_label = "Initial prompt" if not latest else "Follow-up message"
         prompt_html = f"""
@@ -345,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
   <h2>{prompt_label}</h2>
   <p>{"Includes the task, repository structure, and response format." if not latest else "Contains only new results and status since the latest chatbot response."}</p>
   <div class="row">
-    <button id="copy-prompt" class="primary" type="button">Copy {prompt_label.lower()}</button>
+    <button id="copy-prompt" class="primary" type="button" {'disabled' if is_running else ''}>Copy {prompt_label.lower()}</button>
     <span id="copy-status" role="status" aria-live="polite"></span>
   </div>
   <details>
@@ -367,30 +467,32 @@ class Handler(BaseHTTPRequestHandler):
       <details><summary>Task</summary><pre>{h(session.task)}</pre></details>
       {rollback_html}
     </div>
-    {approved_html}
+    <div id="approved-commands">{approved_html}</div>
   </div>
   <div>
-    <div class="card next-step"><h2>Next step</h2><p>{h(next_step)}</p></div>
+    <div id="next-step" class="card next-step"><h2>Next step</h2><p>{h(next_step)}</p></div>
     {message_html}
     {changes_html}
-    {commands_html}
-    {prompt_html}
+    <p id="command-action-error" class="error" role="alert"></p>
+    <p id="command-refresh-error" class="error" role="alert"></p>
+    <div id="commands-panel" data-session="{e(sid)}">{commands_html}</div>
+    <div id="prompt-panel">{prompt_html}</div>
     <div class="card">
       <h2>Paste chatbot response</h2>
       <form method="post" action="/response">
         <input type="hidden" name="session" value="{e(sid)}">
         <textarea name="response" placeholder="Paste the complete response, including JSON action blocks." required></textarea>
         <br><br>
-        <input class="primary" type="submit" value="Process response">
+        <input id="process-response" class="primary" type="submit" value="Process response" {'disabled' if is_running else ''}>
       </form>
     </div>
   </div>
 </div>
 <script>
-  const promptText = document.getElementById("prompt");
-  const copyStatus = document.getElementById("copy-status");
-  const copyButton = document.getElementById("copy-prompt");
-  if (copyButton) copyButton.addEventListener("click", async () => {{
+  document.addEventListener("click", async (event) => {{
+    if (event.target.id !== "copy-prompt") return;
+    const promptText = document.getElementById("prompt");
+    const copyStatus = document.getElementById("copy-status");
     try {{
       await navigator.clipboard.writeText(promptText.value);
       copyStatus.textContent = "Copied. Paste it into the same chatbot conversation.";
@@ -403,6 +505,87 @@ class Handler(BaseHTTPRequestHandler):
       copyStatus.className = "error";
     }}
   }});
+
+  const commandPanel = document.getElementById("commands-panel");
+  const sessionId = commandPanel.dataset.session;
+  const refreshError = document.getElementById("command-refresh-error");
+  const actionError = document.getElementById("command-action-error");
+  let submitting = false;
+  let timer = null;
+
+  async function refreshCommandStatus() {{
+    try {{
+      const response = await fetch("/command-status?id=" + encodeURIComponent(sessionId), {{cache: "no-store"}});
+      if (!response.ok) throw new Error("Status request failed (" + response.status + ").");
+      const data = await response.json();
+      refreshError.textContent = "";
+      const roundSummary = document.getElementById("round-summary");
+      if (roundSummary) roundSummary.textContent = data.round_summary;
+      let running = false;
+      for (const command of data.commands) {{
+        const section = Array.from(commandPanel.querySelectorAll("[data-command-id]"))
+          .find(item => item.dataset.commandId === command.id);
+        if (!section) continue;
+        if (command.status === "running") {{
+          running = true;
+          section.querySelector(".command-status").textContent = command.text;
+          section.dataset.commandStatus = command.status;
+        }}
+      }}
+      if (!running && !submitting) {{
+        const page = await fetch("/session?id=" + encodeURIComponent(sessionId), {{cache: "no-store"}});
+        if (!page.ok) throw new Error("Could not refresh command results (" + page.status + ").");
+        const updated = new DOMParser().parseFromString(await page.text(), "text/html");
+        const preview = document.querySelector("#prompt-panel details");
+        const wasOpen = preview && preview.open;
+        for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel"]) {{
+          document.getElementById(id).innerHTML = updated.getElementById(id).innerHTML;
+        }}
+        const newPreview = document.querySelector("#prompt-panel details");
+        if (newPreview && wasOpen) newPreview.open = true;
+        document.getElementById("process-response").disabled = false;
+        clearInterval(timer);
+        timer = null;
+      }}
+    }} catch (error) {{
+      refreshError.textContent = "Could not refresh command status: " + error.message + ". Retrying; do not rerun until the status is known.";
+    }}
+  }}
+
+  function startPolling() {{
+    if (!timer) timer = setInterval(refreshCommandStatus, 1000);
+  }}
+
+  document.addEventListener("submit", async (event) => {{
+    const form = event.target;
+    if (!form.matches(".command-form")) return;
+    event.preventDefault();
+    if (submitting) return;
+    submitting = true;
+    refreshError.textContent = "";
+    actionError.textContent = "";
+    form.closest("[data-command-id]").querySelector(".command-status").textContent = "Starting command...";
+    commandPanel.querySelectorAll('input[type="submit"]').forEach(button => button.disabled = true);
+    document.getElementById("process-response").disabled = true;
+    const copy = document.getElementById("copy-prompt");
+    if (copy) copy.disabled = true;
+    document.querySelector("#next-step p").textContent = "Starting command. Wait for it to finish before sending the follow-up.";
+    startPolling();
+    try {{
+      const response = await fetch(form.action, {{method: "POST", body: new URLSearchParams(new FormData(form))}});
+      if (!response.ok) {{
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        throw new Error(page.querySelector(".error pre")?.textContent || "Could not execute command.");
+      }}
+    }} catch (error) {{
+      actionError.textContent = "Command request failed: " + error.message + ". Check its status before retrying.";
+    }} finally {{
+      submitting = false;
+      await refreshCommandStatus();
+    }}
+  }});
+
+  if (commandPanel.querySelector('[data-command-status="running"]')) startPolling();
 </script>
 """
         self.send_html(body)

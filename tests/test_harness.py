@@ -4,8 +4,10 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from relay_harness import Harness, RelayError, extract_actions, safe_repo_path
 
@@ -121,6 +123,85 @@ class HarnessTests(unittest.TestCase):
             session, '{"action":"complete","summary":"Done"}'
         )
         self.assertEqual(session.prompt, "")
+
+    def test_running_command_is_visible_and_cannot_run_twice(self) -> None:
+        session = self.harness.start(str(self.root), "Run tests")
+        self.harness.process_response(
+            session, '{"action":"run_command","command":["test-command"],"cwd":"."}'
+        )
+        command = session.pending_commands[0]
+        started = threading.Event()
+        finish = threading.Event()
+
+        def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            started.set()
+            if not finish.wait(5):
+                raise TimeoutError("Test did not release command")
+            return subprocess.CompletedProcess(["test-command"], 1, stdout="tests ran", stderr="failed")
+
+        with patch("relay_harness.subprocess.run", side_effect=fake_run) as runner:
+            worker = threading.Thread(target=self.harness.execute_command, args=(session, command.id))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(command.status, "running")
+                self.assertIn("still running", session.prompt)
+                self.assertEqual(
+                    json.loads(self.harness.session_path(session.id).read_text(encoding="utf-8"))
+                    ["pending_commands"][0]["status"], "running",
+                )
+                with self.assertRaises(RelayError):
+                    self.harness.execute_command(session, command.id)
+                with self.assertRaises(RelayError):
+                    self.harness.process_response(session, '{"action":"complete"}')
+            finally:
+                finish.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(command.status, "executed")
+        self.assertEqual(command.result["exit_code"], 1)
+        self.assertIn("tests ran", session.prompt)
+        self.assertIn("failed", session.prompt)
+
+    def test_restart_reports_unknown_outcome_for_running_command(self) -> None:
+        session = self.harness.start(str(self.root), "Run tests")
+        self.harness.process_response(
+            session, '{"action":"run_command","command":["test-command"],"cwd":"."}'
+        )
+        session.pending_commands[0].status = "running"
+        self.harness.save(session)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.pending_commands[0].status, "interrupted")
+        self.assertIn("outcome is unknown", reloaded.prompt)
+        self.assertIn("may still be running", reloaded.prompt)
+
+    def test_command_start_error_is_recorded_as_failure(self) -> None:
+        session = self.harness.start(str(self.root), "Run tests")
+        self.harness.process_response(
+            session, '{"action":"run_command","command":["test-command"],"cwd":"."}'
+        )
+        command = session.pending_commands[0]
+        with patch("relay_harness.subprocess.run", side_effect=ValueError("Invalid argument")):
+            result = self.harness.execute_command(session, command.id)
+        self.assertEqual(command.status, "executed")
+        self.assertEqual(result["exit_code"], -1)
+        self.assertIs(result["started"], False)
+        self.assertIn("Invalid argument", session.prompt)
+
+    def test_command_rounds_persist_and_legacy_round_is_unknown(self) -> None:
+        session = self.harness.start(str(self.root), "Run tests")
+        for command in ("first", "second"):
+            self.harness.process_response(
+                session, json.dumps({"action": "run_command", "command": [command]})
+            )
+        self.assertEqual([item.iteration_number for item in session.pending_commands], [1, 2])
+        path = self.harness.session_path(session.id)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["pending_commands"][0].pop("iteration_number")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual([item.iteration_number for item in loaded.pending_commands], [None, 2])
 
     def test_replace_apply_and_rollback(self) -> None:
         session = self.harness.start(str(self.root), "Edit hello")

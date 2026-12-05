@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import threading
+import time
 import unittest
+import json
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 import app
-from relay_harness import Change, Iteration, Session
+from relay_harness import Change, CommandProposal, Iteration, Session
 
 
 class SessionPageTests(unittest.TestCase):
@@ -63,6 +66,76 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("No follow-up is needed", page)
         self.assertIn("Chatbot marked the task complete: Done", page)
         self.assertNotIn('id="copy-prompt"', page)
+
+    def test_running_and_finished_command_states(self) -> None:
+        command = CommandProposal(
+            id="cmd", command=["tests"], cwd=".", status="running",
+            started_at=time.time() - 3, iteration_number=1,
+        )
+        session = Session(
+            id="test", repo="repo", prompt="running",
+            iterations=[Iteration(number=1, response="")], pending_commands=[command],
+        )
+        page = self.page_for(session)
+        self.assertIn("A command is running", page)
+        self.assertIn("Running (", page)
+        self.assertIn("Output will appear when the command finishes", page)
+        self.assertIn('id="process-response" class="primary" type="submit" value="Process response" disabled', page)
+        with patch.object(app.HARNESS, "load", return_value=session):
+            with urllib.request.urlopen(self.url.replace("/session?", "/command-status?")) as response:
+                status = json.load(response)
+        self.assertEqual(status["commands"][0]["status"], "running")
+        self.assertIn("1 running", status["round_summary"])
+        command.status = "executed"
+        command.result = {"exit_code": 2, "duration_seconds": 3.2, "stdout": "", "stderr": "test failure"}
+        page = self.page_for(session)
+        self.assertIn("Failed (exit code 2, 3.2s)", page)
+        self.assertIn("test failure", page)
+
+    def test_round_groups_and_current_summary(self) -> None:
+        result = {"exit_code": 0, "duration_seconds": 1, "stdout": "", "stderr": ""}
+        session = Session(
+            id="test", repo="repo",
+            iterations=[Iteration(number=1, response=""), Iteration(number=2, response="")],
+            pending_commands=[
+                CommandProposal(id="old", command="old test", cwd=".", iteration_number=1),
+                CommandProposal(id="unknown", command="legacy test", cwd="."),
+                CommandProposal(id="done", command="done test", cwd=".", iteration_number=2,
+                                status="executed", result=result),
+                CommandProposal(id="waiting", command="new test", cwd=".", iteration_number=2),
+            ],
+        )
+        page = self.page_for(session)
+        self.assertLess(page.index("Current round (2)"), page.index("Round 1 (previous)"))
+        self.assertLess(page.index("done test"), page.index("Round 1 (previous)"))
+        self.assertLess(page.index("Round 1 (previous)"), page.index("old test"))
+        self.assertLess(page.index("Earlier commands (round unknown)"), page.index("legacy test"))
+        self.assertIn("Not all commands have finished. 2 total: 1 succeeded, 1 awaiting approval.", page)
+
+        session.pending_commands[-1].status = "executed"
+        session.pending_commands[-1].result = {**result, "exit_code": 1, "started": True}
+        self.assertIn("All commands in this round were executed. 2 total: 1 succeeded, 1 failed.",
+                      self.page_for(session))
+        session.pending_commands[-1].result = {**result, "exit_code": -1, "started": False}
+        self.assertIn("Not all commands were started. 2 total: 1 succeeded, 1 could not start.",
+                      self.page_for(session))
+        session.pending_commands[-1].status = "interrupted"
+        self.assertIn("Not all command outcomes are known.", self.page_for(session))
+
+    def test_reused_command_belongs_to_current_round(self) -> None:
+        session = Session(
+            id="test", repo="repo", iterations=[Iteration(number=4, response="")],
+            approved_commands=[{"command": "tests", "cwd": "."}],
+        )
+        request = urllib.request.Request(
+            self.url.replace("/session?id=test", "/reuse"),
+            data=urllib.parse.urlencode({"session": "test", "command_index": "0"}).encode(),
+        )
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "save"):
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(session.pending_commands[0].iteration_number, 4)
 
 
 if __name__ == "__main__":

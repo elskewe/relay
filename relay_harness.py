@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -228,6 +229,8 @@ class CommandProposal:
     status: str = "pending"
     approved: bool = False
     result: dict[str, Any] | None = None
+    started_at: float | None = None
+    iteration_number: int | None = None
 
 
 @dataclass
@@ -259,11 +262,16 @@ class Harness:
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[str, Session] = {}
+        self.lock = threading.RLock()
 
     def session_path(self, session_id: str) -> Path:
         return self.state_dir / f"{session_id}.json"
 
     def load(self, session_id: str) -> Session:
+        with self.lock:
+            return self._load(session_id)
+
+    def _load(self, session_id: str) -> Session:
         if session_id in self.sessions:
             return self.sessions[session_id]
         path = self.session_path(session_id)
@@ -305,6 +313,15 @@ class Harness:
                         "recovered": True,
                     })
             migrated = True
+        interrupted = [command for command in session.pending_commands if command.status == "running"]
+        for command in interrupted:
+            command.status = "interrupted"
+            command.started_at = None
+            if session.iterations:
+                session.iterations[-1].errors.append(
+                    f"Relay cannot confirm whether {command.command} is still running. Its outcome is unknown."
+                )
+        migrated = migrated or bool(interrupted)
         if migrated:
             session.prompt = self.build_prompt(session)
             self.save(session)
@@ -312,6 +329,10 @@ class Harness:
         return session
 
     def save(self, session: Session) -> None:
+        with self.lock:
+            self._save(session)
+
+    def _save(self, session: Session) -> None:
         self.sessions[session.id] = session
         path = self.session_path(session.id)
         data = {
@@ -378,8 +399,12 @@ class Harness:
                     ])
             if session.pending_changes:
                 context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
-            if any(command.status != "executed" for command in session.pending_commands):
+            if any(command.status == "pending" for command in session.pending_commands):
                 context_parts.extend(["Proposed commands are awaiting approval and have not yet been run.", ""])
+            if any(command.status == "running" for command in session.pending_commands):
+                context_parts.extend(["An approved command is still running; its results are not available yet.", ""])
+            if any(command.status == "interrupted" for command in session.pending_commands):
+                context_parts.extend(["A command's outcome is unknown after Relay restarted; it may still be running.", ""])
             return "\n".join(context_parts).strip()
 
         repo = Path(session.repo)
@@ -417,6 +442,12 @@ class Harness:
         return "\n".join(context_parts)
 
     def process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
+        with self.lock:
+            if any(command.status == "running" for command in session.pending_commands):
+                raise RelayError("Wait for the running command to finish before processing another response.")
+            return self._process_response(session, response)
+
+    def _process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
         actions = extract_actions(response)
         iteration = Iteration(
             number=len(session.iterations) + 1,
@@ -479,6 +510,7 @@ class Harness:
                         id=str(uuid.uuid4()),
                         command=command,
                         cwd=cwd,
+                        iteration_number=iteration.number,
                     )
                     session.pending_commands.append(proposal)
                     messages.append({"type": "command", "command": vars(proposal)})
@@ -581,24 +613,45 @@ class Harness:
         return {"command": command, "cwd": cwd}
 
     def execute_command(self, session: Session, proposal_id: str) -> dict[str, Any]:
-        proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)
-        if proposal is None:
-            raise RelayError("Command proposal not found.")
-        cwd = safe_repo_path(Path(session.repo), proposal.cwd)
-        if not cwd.exists() or not cwd.is_dir():
-            raise RelayError(f"Command working directory does not exist: {proposal.cwd}")
+        with self.lock:
+            proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)
+            if proposal is None:
+                raise RelayError("Command proposal not found.")
+            if any(item.status == "running" for item in session.pending_commands):
+                raise RelayError("A command is already running in this session.")
+            if proposal.status not in ("pending", "interrupted"):
+                raise RelayError("This command has already been executed; queue it again to rerun.")
+            cwd = safe_repo_path(Path(session.repo), proposal.cwd)
+            if not cwd.exists() or not cwd.is_dir():
+                raise RelayError(f"Command working directory does not exist: {proposal.cwd}")
 
-        if isinstance(proposal.command, str):
-            if os.name == "nt":
-                argv = shlex.split(proposal.command, posix=False)
-            else:
-                argv = shlex.split(proposal.command)
-        else:
-            argv = proposal.command
-        if not argv:
-            raise RelayError("Command is empty.")
+            try:
+                if isinstance(proposal.command, str):
+                    argv = shlex.split(proposal.command, posix=os.name != "nt")
+                else:
+                    argv = proposal.command
+            except ValueError as exc:
+                raise RelayError(f"Invalid command: {exc}") from exc
+            if not argv:
+                raise RelayError("Command is empty.")
+            previous_status = proposal.status
+            previous_approval = proposal.approved
+            previous_prompt = session.prompt
+            proposal.status = "running"
+            proposal.approved = True
+            proposal.started_at = time.time()
+            session.prompt = self.build_prompt(session)
+            try:
+                self.save(session)
+            except OSError:
+                proposal.status = previous_status
+                proposal.approved = previous_approval
+                proposal.started_at = None
+                session.prompt = previous_prompt
+                raise
 
         started = time.monotonic()
+        command_started: bool | None = True
         try:
             result = subprocess.run(
                 argv,
@@ -614,29 +667,38 @@ class Harness:
             stderr = result.stderr
         except subprocess.TimeoutExpired as exc:
             exit_code = -1
-            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-            stderr = (exc.stderr if isinstance(exc.stderr, str) else "") + "\nCommand timed out after 600 seconds."
-        except FileNotFoundError as exc:
+            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            stderr += "\nCommand timed out after 600 seconds."
+        except (OSError, ValueError) as exc:
             exit_code = -1
             stdout = ""
-            stderr = f"Executable not found: {exc}"
+            stderr = f"Could not start command: {exc}"
+            command_started = False
+        except subprocess.SubprocessError as exc:
+            exit_code = -1
+            stdout = ""
+            stderr = f"Command execution error: {exc}"
+            command_started = None
 
         output = {
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
             "duration_seconds": round(time.monotonic() - started, 3),
+            "started": command_started,
         }
-        proposal.status = "executed"
-        proposal.approved = True
-        proposal.result = output
-        signature = self.command_signature(proposal.command, proposal.cwd)
-        if signature not in session.approved_commands:
-            session.approved_commands.append(signature)
-        if session.iterations:
-            session.iterations[-1].events.append({
-                "type": "command", "command": proposal.command, "cwd": proposal.cwd, "result": output,
-            })
-        session.prompt = self.build_prompt(session)
-        self.save(session)
+        with self.lock:
+            proposal.status = "executed"
+            proposal.started_at = None
+            proposal.result = output
+            signature = self.command_signature(proposal.command, proposal.cwd)
+            if signature not in session.approved_commands:
+                session.approved_commands.append(signature)
+            if session.iterations:
+                session.iterations[-1].events.append({
+                    "type": "command", "command": proposal.command, "cwd": proposal.cwd, "result": output,
+                })
+            session.prompt = self.build_prompt(session)
+            self.save(session)
         return output
