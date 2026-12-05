@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 import uuid
 from http import HTTPStatus
@@ -13,11 +14,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from local_mcp import PRESETS
 from relay_harness import CommandProposal, Harness, RelayError, Session
 
 
 DEFAULT_REPO = str(Path.cwd())
 STATE_DIR = Path(os.environ.get("RELAY_STATE_DIR", Path(tempfile.gettempdir()) / "relay-harness"))
+if "RELAY_STATE_DIR" in os.environ:
+    MCP_SETTINGS_DIR = STATE_DIR
+elif os.name == "nt":
+    MCP_SETTINGS_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "Relay"
+else:
+    MCP_SETTINGS_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "relay"
 
 
 def e(value: object) -> str:
@@ -48,6 +56,25 @@ def pick_directory(initial_path: str) -> str:
             root.destroy()
     except tk.TclError as exc:
         raise RelayError(f"Could not open the folder picker: {exc}. Enter the path manually.") from exc
+
+
+def pick_executable(initial_path: str) -> str:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise RelayError("The file picker requires tkinter; enter the executable path manually.") from exc
+    try:
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            parent = Path(initial_path).parent if initial_path else Path(DEFAULT_REPO)
+            return filedialog.askopenfilename(parent=root, title="Select MCP server executable", initialdir=str(parent))
+        finally:
+            root.destroy()
+    except tk.TclError as exc:
+        raise RelayError(f"Could not open the file picker: {exc}. Enter the path manually.") from exc
 
 
 def layout(title: str, body: str) -> str:
@@ -87,7 +114,7 @@ def layout(title: str, body: str) -> str:
 </html>"""
 
 
-HARNESS = Harness(STATE_DIR)
+HARNESS = Harness(STATE_DIR, MCP_SETTINGS_DIR)
 
 
 def next_step_for(session: Session) -> str:
@@ -149,26 +176,62 @@ def mcp_panel(session: Session) -> str:
 <form method="post" action="/mcp-remove">
   <input type="hidden" name="session" value="{e(session.id)}">
   <input type="hidden" name="server" value="{e(config.name)}">
-  <button type="submit">Remove saved configuration</button>
+  <button type="submit">Remove from this session</button>
 </form>
 """)
+    saved_servers = HARNESS.saved_mcp_servers()
+    session_names = {config.name for config in session.mcp_servers}
+    for saved in saved_servers:
+        parts.append(f"<h3>Saved server: {h(saved.name)}</h3>")
+        parts.append(f"<details><summary>Saved settings</summary><pre>{h(saved.command)}\n"
+                     f"Arguments: {h(saved.args)}\nPreset: {h(saved.preset)}\n"
+                     f"Options: {h(saved.options)}\nTimeout: {h(saved.timeout)}s</pre></details>")
+        if saved.name not in session_names:
+            parts.append(f"""
+<form method="post" action="/mcp-start-saved">
+  <input type="hidden" name="session" value="{e(session.id)}">
+  <input type="hidden" name="server" value="{e(saved.name)}">
+  <button type="submit">Start {h(saved.name)}</button>
+</form>
+""")
+        parts.append(f"""
+<form method="post" action="/mcp-forget">
+  <input type="hidden" name="session" value="{e(session.id)}">
+  <input type="hidden" name="server" value="{e(saved.name)}">
+  <button type="submit">Forget saved settings for {h(saved.name)}</button>
+</form>
+""")
+    preset_options = "".join(
+        f'<option value="{e(item["id"])}" data-name="{e(item["default_name"])}" '
+        f'data-placeholder="{e(item["command_placeholder"])}">{h(item["label"])}</option>'
+        for item in PRESETS
+    )
+    descriptions = "".join(f'<li><strong>{h(item["label"])}:</strong> {h(item["description"])}</li>' for item in PRESETS)
+    fields = "".join(
+        f'<label data-preset-option="{e(item["id"])}">{h(option["label"])}'
+        f'<input name="option_{e(option["id"])}" placeholder="{e(option["placeholder"])}"></label>'
+        for item in PRESETS for option in item["options"]
+    )
+    first = PRESETS[0]
     parts.append(f"""
 <details>
-  <summary>Connect a local server</summary>
+  <summary>Set up a local server</summary>
   <form method="post" action="/mcp-connect">
     <input type="hidden" name="session" value="{e(session.id)}">
     <label>Preset
-      <select name="preset"><option value="matlab">MATLAB</option><option value="custom">Custom stdio server</option></select>
+      <select name="preset">{preset_options}</select>
     </label>
-    <p>MATLAB preset: server telemetry off, a new MATLAB session, and this repository as its initial folder.
-       A MATLAB license and R2021a+ are required.</p>
-    <label>Server name<input name="name" value="matlab" required></label>
-    <label>Local executable<input name="command" placeholder="C:\\tools\\matlab-mcp-server-windows-x64.exe" required></label>
-    <label>Arguments (JSON array)<input name="args" value="[]" required></label>
-    <label>MATLAB installation folder (optional; MATLAB preset only)<input name="matlab_root" placeholder="C:\\Program Files\\MATLAB\\R2026a"></label>
+    <ul>{descriptions}</ul>
+    <label>Server name<input name="name" value="{e(first["default_name"])}" required></label>
+    <label for="mcp-executable">Local executable</label>
+    <div class="row path-row"><input id="mcp-executable" name="command" placeholder="{e(first["command_placeholder"])}" required>
+      <button type="button" class="pick-mcp-executable">Browse...</button></div>
+    <p class="error mcp-picker-error" role="alert"></p>
+    <label>Extra arguments (TOML array)<input name="args" value="[]" required></label>
+    {fields}
     <label>Tool timeout (seconds)<input type="number" name="timeout" value="600" min="1" max="86400" required></label>
     <p>Review the executable and arguments before connecting. Custom servers may use the network;
-       local stdio transport does not restrict their behavior.</p>
+       local stdio transport does not restrict their behavior. Settings are saved for reuse across sessions.</p>
     <button type="submit">Approve server startup and connect</button>
   </form>
 </details>
@@ -282,8 +345,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html('<div class="card error">Cross-origin requests are not allowed.</div>', HTTPStatus.FORBIDDEN)
             return
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/pick-directory":
-            self.handle_pick_directory()
+        if parsed.path in ("/pick-directory", "/pick-executable"):
+            self.handle_pick_path(parsed.path == "/pick-executable")
             return
         values = self.post_values()
         try:
@@ -311,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.load(sid)
                 HARNESS.execute_command(session, proposal_id)
                 self.send_redirect("/session?id=" + sid)
-            elif parsed.path in ("/mcp-connect", "/mcp-reconnect", "/mcp-disconnect", "/mcp-remove"):
+            elif parsed.path in ("/mcp-connect", "/mcp-reconnect", "/mcp-disconnect", "/mcp-remove", "/mcp-start-saved", "/mcp-forget"):
                 sid = values["session"]
                 session = HARNESS.load(sid)
                 if parsed.path == "/mcp-connect":
@@ -319,16 +382,24 @@ class Handler(BaseHTTPRequestHandler):
                         timeout = int(values.get("timeout", "600"))
                     except ValueError as exc:
                         raise RelayError("Tool timeout must be an integer number of seconds.") from exc
-                    HARNESS.connect_mcp(
-                        session, values["name"], values["command"], json.loads(values.get("args", "[]")),
-                        timeout, values.get("preset", "custom"), values.get("matlab_root", ""),
-                    )
+                    try:
+                        arguments = tomllib.loads("args = " + values.get("args", "[]"))["args"]
+                    except (tomllib.TOMLDecodeError, KeyError) as exc:
+                        raise RelayError(f"Extra arguments must be a TOML array: {exc}") from exc
+                    options = {key[7:]: value for key, value in values.items()
+                               if key.startswith("option_") and value}
+                    HARNESS.connect_mcp(session, values["name"], values["command"], arguments,
+                                        timeout, values.get("preset", "custom"), options, save_for_reuse=True)
                 elif parsed.path == "/mcp-reconnect":
                     HARNESS.reconnect_mcp(session, values["server"])
                 elif parsed.path == "/mcp-disconnect":
                     HARNESS.disconnect_mcp(session, values["server"])
-                else:
+                elif parsed.path == "/mcp-remove":
                     HARNESS.remove_mcp(session, values["server"])
+                elif parsed.path == "/mcp-start-saved":
+                    HARNESS.start_saved_mcp(session, values["server"])
+                else:
+                    HARNESS.forget_saved_mcp(values["server"])
                 self.send_redirect("/session?id=" + sid)
             elif parsed.path == "/reuse":
                 sid = values["session"]
@@ -352,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             back = "/session?id=" + urllib.parse.quote(values["session"]) if "session" in values else "/"
             self.send_html(f'<div class="card error"><h2>Operation failed</h2><pre>{h(exc)}</pre><p><a href="{e(back)}">Back</a></p></div>', HTTPStatus.BAD_REQUEST)
 
-    def handle_pick_directory(self) -> None:
+    def handle_pick_path(self, executable: bool = False) -> None:
         if self.headers.get_content_type() != "application/json":
             self.send_json({"error": "Expected a JSON request."}, HTTPStatus.BAD_REQUEST)
             return
@@ -363,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
                 raise ValueError("Expected a path string.")
-            path = pick_directory(payload["path"])
+            path = pick_executable(payload["path"]) if executable else pick_directory(payload["path"])
         except (ValueError, UnicodeDecodeError, RelayError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -420,6 +491,10 @@ class Handler(BaseHTTPRequestHandler):
         except RelayError as exc:
             self.send_html(f'<div class="card error">{h(exc)}<br><a href="/">Start new session</a></div>', HTTPStatus.NOT_FOUND)
             return
+        try:
+            servers_html = mcp_panel(session)
+        except (RelayError, OSError) as exc:
+            servers_html = f'<div class="card error"><h2>Local MCP servers</h2><p>{h(exc)}</p></div>'
 
         latest = session.iterations[-1] if session.iterations else None
         message_html = ""
@@ -562,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
       {rollback_html}
     </div>
     <div id="approved-commands">{approved_html}</div>
-    <div id="mcp-panel">{mcp_panel(session)}</div>
+    <div id="mcp-panel">{servers_html}</div>
   </div>
   <div>
     <div id="next-step" class="card next-step"><h2>Next step</h2><p>{h(next_step)}</p></div>
@@ -584,6 +659,51 @@ class Handler(BaseHTTPRequestHandler):
   </div>
 </div>
 <script>
+  function updatePreset(form, resetName) {{
+    const select = form.elements.preset;
+    const option = select.selectedOptions[0];
+    if (resetName && form.elements.name.value === (select.dataset.previousName || "")) {{
+      form.elements.name.value = option.dataset.name;
+    }}
+    select.dataset.previousName = option.dataset.name;
+    form.elements.command.placeholder = option.dataset.placeholder;
+    form.querySelectorAll("[data-preset-option]").forEach(field => {{
+      field.hidden = field.dataset.presetOption !== select.value;
+      field.querySelector("input").disabled = field.hidden;
+    }});
+  }}
+  function initializePresetForms() {{
+    document.querySelectorAll('form[action="/mcp-connect"]').forEach(form => updatePreset(form, false));
+  }}
+  document.addEventListener("change", (event) => {{
+    if (event.target.matches('form[action="/mcp-connect"] select[name="preset"]')) {{
+      updatePreset(event.target.form, true);
+    }}
+  }});
+  initializePresetForms();
+
+  document.addEventListener("click", async (event) => {{
+    if (!event.target.matches(".pick-mcp-executable")) return;
+    const form = event.target.closest("form");
+    const input = form.elements.command;
+    const error = form.querySelector(".mcp-picker-error");
+    event.target.disabled = true;
+    error.textContent = "";
+    try {{
+      const response = await fetch("/pick-executable", {{
+        method: "POST", headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ path: input.value }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "File picker failed.");
+      if (result.path) input.value = result.path;
+    }} catch (failure) {{
+      error.textContent = "File picker failed: " + failure.message;
+    }} finally {{
+      event.target.disabled = false;
+    }}
+  }});
+
   document.addEventListener("click", async (event) => {{
     if (event.target.id !== "copy-prompt") return;
     const promptText = document.getElementById("prompt");
@@ -636,6 +756,7 @@ class Handler(BaseHTTPRequestHandler):
         for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel", "mcp-panel"]) {{
           document.getElementById(id).innerHTML = updated.getElementById(id).innerHTML;
         }}
+        initializePresetForms();
         const newPreview = document.querySelector("#prompt-panel details");
         if (newPreview && wasOpen) newPreview.open = true;
         document.getElementById("process-response").disabled = false;

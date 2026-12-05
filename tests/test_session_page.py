@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import app
 from local_mcp import ServerConfig
-from relay_harness import Change, CommandProposal, Iteration, Session
+from relay_harness import Change, CommandProposal, Iteration, SavedMCPServer, Session
 
 
 class SessionPageTests(unittest.TestCase):
@@ -30,7 +30,8 @@ class SessionPageTests(unittest.TestCase):
         cls.thread.join()
 
     def page_for(self, session: Session) -> str:
-        with patch.object(app.HARNESS, "load", return_value=session):
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[]):
             with urllib.request.urlopen(self.url) as response:
                 return response.read().decode("utf-8")
 
@@ -176,6 +177,27 @@ class SessionPageTests(unittest.TestCase):
                 urllib.request.urlopen(request)
             self.assertEqual(caught.exception.code, 403)
             connect.assert_not_called()
+
+    def test_saved_server_can_be_started_in_one_click(self) -> None:
+        session = Session(id="test", repo="repo")
+        saved = SavedMCPServer("matlab", "server.exe", [], 600, "matlab")
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[saved]):
+            with urllib.request.urlopen(self.url) as response:
+                page = response.read().decode()
+        self.assertIn('action="/mcp-start-saved"', page)
+        self.assertIn("Start matlab", page)
+        self.assertIn("Browse...", page)
+        request = urllib.request.Request(
+            self.url.replace("/session?id=test", "/mcp-start-saved"),
+            data=urllib.parse.urlencode({"session": "test", "server": "matlab"}).encode(),
+        )
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[saved]), \
+             patch.object(app.HARNESS, "start_saved_mcp") as start:
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+            start.assert_called_once_with(session, "matlab")
 
 
 if __name__ == "__main__":

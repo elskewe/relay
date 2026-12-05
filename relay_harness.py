@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import threading
 import time
+import tomllib
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -264,10 +265,20 @@ class Session:
     mcp_updates: list[str] = field(default_factory=list)
 
 
+@dataclass
+class SavedMCPServer:
+    name: str
+    command: str
+    args: list[str]
+    timeout: int
+    preset: str
+
+
 class Harness:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, mcp_settings_dir: Path | None = None):
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.mcp_settings_dir = mcp_settings_dir or state_dir
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
         self.mcp_connections: dict[tuple[str, str], LocalMCP] = {}
@@ -285,10 +296,10 @@ class Harness:
 
     def connect_mcp(
         self, session: Session, name: str, command: str, args: object,
-        timeout: int = 600, preset: str = "custom", matlab_root: str = "",
+        timeout: int = 600, preset: str = "custom", save_for_reuse: bool = False,
     ) -> None:
         try:
-            config = server_config(name, command, args, timeout, preset, Path(session.repo), matlab_root)
+            config = server_config(name, command, args, timeout, preset, Path(session.repo))
         except MCPError as exc:
             raise RelayError(str(exc)) from exc
         with self.lock:
@@ -296,9 +307,88 @@ class Harness:
                 raise RelayError("Wait for execution to finish before changing MCP connections.")
             if any(item.name == name for item in session.mcp_servers):
                 raise RelayError("That server name already exists; disconnect or reconnect it instead.")
+            if save_for_reuse:
+                saved = self.saved_mcp_servers()
+                if any(item.name == name for item in saved):
+                    raise RelayError("A saved server with that name already exists. Use Start or forget its saved settings first.")
+                assert isinstance(args, list)
+                saved.append(SavedMCPServer(name, command, args, timeout, preset))
+                self.save_mcp_servers(saved)
             session.mcp_servers.append(config)
             self.save(session)
         self.reconnect_mcp(session, name)
+
+    def saved_mcp_servers(self) -> list[SavedMCPServer]:
+        with self.lock:
+            path = self.mcp_settings_dir / "mcp-servers.toml"
+            if not path.exists():
+                return []
+            try:
+                with path.open("rb") as source:
+                    data = tomllib.load(source).get("servers", [])
+                if not isinstance(data, list):
+                    raise ValueError("Expected a list of saved servers.")
+                servers = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        raise ValueError("Expected a saved server table.")
+                    item = dict(item)
+                    options = item.pop("options", {})
+                    if not isinstance(options, dict) or any(
+                        key != "matlab_root" or item.get("preset") != "matlab"
+                        or not isinstance(value, str) or "\x00" in value
+                        for key, value in options.items()
+                    ):
+                        raise ValueError("Unsupported legacy preset options.")
+                    matlab_root = options.get("matlab_root", "").strip()
+                    if matlab_root:
+                        if not isinstance(item.get("args"), list):
+                            raise ValueError("Expected a saved server argument list.")
+                        item["args"] = [*item["args"], f"--matlab-root={matlab_root}"]
+                    servers.append(SavedMCPServer(**item))
+                names: set[str] = set()
+                for item in servers:
+                    server_config(item.name, item.command, item.args, item.timeout, item.preset, Path("."))
+                    if item.name in names:
+                        raise ValueError(f"Duplicate server name: {item.name}")
+                    names.add(item.name)
+                return servers
+            except (ValueError, TypeError, MCPError) as exc:
+                raise RelayError(f"Could not read saved MCP servers from {path}: {exc}") from exc
+
+    def save_mcp_servers(self, servers: list[SavedMCPServer]) -> None:
+        with self.lock:
+            self.mcp_settings_dir.mkdir(parents=True, exist_ok=True)
+            path = self.mcp_settings_dir / "mcp-servers.toml"
+            temporary = self.mcp_settings_dir / f".mcp-servers-{uuid.uuid4()}.tmp"
+            try:
+                lines = []
+                for item in servers:
+                    lines.append("[[servers]]")
+                    for key in ("name", "command", "args", "timeout", "preset"):
+                        lines.append(f"{key} = {json.dumps(getattr(item, key), ensure_ascii=False)}")
+                    lines.append("")
+                temporary.write_text("\n".join(lines), encoding="utf-8")
+                os.replace(temporary, path)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+
+    def start_saved_mcp(self, session: Session, name: str) -> None:
+        with self.lock:
+            saved = next((item for item in self.saved_mcp_servers() if item.name == name), None)
+            if saved is None:
+                raise RelayError(f"Saved MCP server not found: {name}")
+        self.connect_mcp(session, saved.name, saved.command, saved.args,
+                         saved.timeout, saved.preset)
+
+    def forget_saved_mcp(self, name: str) -> None:
+        with self.lock:
+            saved = self.saved_mcp_servers()
+            remaining = [item for item in saved if item.name != name]
+            if len(remaining) == len(saved):
+                raise RelayError(f"Saved MCP server not found: {name}")
+            self.save_mcp_servers(remaining)
 
     def reconnect_mcp(self, session: Session, name: str) -> None:
         with self.lock:

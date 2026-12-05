@@ -68,20 +68,30 @@ python -m pip install -r requirements-mcp.txt
 python app.py
 ```
 
-In a session, expand **Local MCP servers > Connect a local server**:
+In a session, expand **Local MCP servers > Set up a local server**:
 
 1. Choose **MATLAB** or **Custom stdio server**.
-2. Enter a name and the path to a trusted local server executable. Arguments
-   are a JSON array of strings, not a shell command.
+2. Enter a name and choose the trusted local server executable using **Browse...**
+   or enter its path. Extra arguments are a TOML array of strings, not a shell
+   command.
 3. Review the settings and click **Approve server startup and connect**.
 4. Copy the updated initial prompt or follow-up into the chatbot. It contains
    the tool names/descriptions and explains how to request schemas.
 
-Relay keeps each stdio connection alive across rounds. Server configuration is
-saved locally; servers do **not** start automatically after Relay restarts.
-Use **Reconnect** to start them again. Disconnect when no longer needed.
-To correct executable settings, disconnect and **Remove saved configuration**,
-then connect again with the corrected settings.
+Relay saves these settings in `mcp-servers.toml` under `%APPDATA%\Relay` on
+Windows or the user configuration directory on other platforms. If
+`RELAY_STATE_DIR` is set, the settings are saved there instead. In any new
+session, click **Start** for the saved server; no paths need to be entered
+again. The repository-dependent preset arguments use the new session's
+repository. Servers do **not** start automatically. Relay keeps each stdio
+connection alive across rounds; after restarting Relay, use **Reconnect** in an
+existing session.
+
+To change settings, disconnect and remove the server from the current session,
+forget its saved settings, then set it up again. Existing configurations created
+before reusable settings remain available in their original sessions but must
+be set up once more to be reusable across sessions. Built-in presets are
+defined in [mcp_presets.toml](mcp_presets.toml).
 Server stderr and connection diagnostics go to Relay's terminal.
 
 The chatbot can request selected tool schemas without running tools:

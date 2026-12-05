@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import threading
+import tomllib
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -13,6 +14,10 @@ from typing import Any
 
 class MCPError(Exception):
     pass
+
+
+with (Path(__file__).parent / "mcp_presets.toml").open("rb") as preset_file:
+    PRESETS: dict[str, dict[str, Any]] = tomllib.load(preset_file)["presets"]
 
 
 def describe_error(exc: BaseException) -> str:
@@ -35,31 +40,27 @@ class ServerConfig:
 
 def server_config(
     name: str, command: str, args: object, timeout: int,
-    preset: str, repo: Path, matlab_root: str = "",
+    preset: str, repo: Path,
 ) -> ServerConfig:
-    if not name or not all(character.isalnum() or character in "_-" for character in name):
+    if not isinstance(name, str) or not name or not all(character.isalnum() or character in "_-" for character in name):
         raise MCPError("Server name must contain only letters, numbers, underscores, or hyphens.")
+    if not isinstance(command, str):
+        raise MCPError("Enter a trusted local server executable.")
     command = command.strip()
     if not command or "\x00" in command:
         raise MCPError("Enter a trusted local server executable.")
     if not isinstance(args, list) or not all(isinstance(arg, str) and "\x00" not in arg for arg in args):
-        raise MCPError("Server arguments must be a JSON array of strings.")
-    if not 1 <= timeout <= 86400:
+        raise MCPError("Server arguments must be an array of strings.")
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
         raise MCPError("Tool timeout must be between 1 and 86400 seconds.")
-    if preset not in ("custom", "matlab"):
+    definition = PRESETS.get(preset)
+    if definition is None:
         raise MCPError("Unknown server preset.")
     arguments = list(args)
-    if preset == "matlab":
-        controlled = ("--disable-telemetry", "--initial-working-folder", "--matlab-session-mode", "--matlab-root")
-        if any(arg == flag or arg.startswith(flag + "=") for arg in arguments for flag in controlled):
-            raise MCPError("Use the MATLAB preset fields instead of overriding its safety/session arguments.")
-        arguments.extend([
-            "--disable-telemetry=true",
-            "--matlab-session-mode=new",
-            f"--initial-working-folder={repo}",
-        ])
-        if matlab_root.strip():
-            arguments.append(f"--matlab-root={matlab_root.strip()}")
+    controlled = [arg.split("=")[0] for arg in definition["arguments"]]
+    if any(arg == flag or arg.startswith(flag + "=") for arg in arguments for flag in controlled):
+        raise MCPError("Extra arguments cannot override the preset's controlled arguments.")
+    arguments.extend(arg.replace("{repository}", str(repo)) for arg in definition["arguments"])
     return ServerConfig(name=name, command=command, args=arguments, timeout=timeout, preset=preset)
 
 

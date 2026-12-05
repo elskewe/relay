@@ -75,6 +75,18 @@ class FolderPickerTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 400)
             picker.assert_not_called()
 
+    def test_executable_picker_returns_selection_and_cancel(self) -> None:
+        request = urllib.request.Request(
+            self.url + "/pick-executable", data=json.dumps({"path": "C:\\tools"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with patch.object(app, "pick_executable", side_effect=["C:\\tools\\server.exe", ""]) as picker:
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(json.load(response)["path"], "C:\\tools\\server.exe")
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(json.load(response)["path"], "")
+            self.assertEqual(picker.call_count, 2)
+
     def test_index_wires_picker_to_repository_field(self) -> None:
         with urllib.request.urlopen(self.url + "/") as response:
             page = response.read().decode("utf-8")

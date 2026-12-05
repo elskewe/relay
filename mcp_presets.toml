@@ -1,0 +1,11 @@
+[presets.matlab]
+name = "MATLAB"
+arguments = [
+  "--disable-telemetry=true",
+  "--matlab-session-mode=new",
+  "--initial-working-folder={repository}",
+]
+
+[presets.custom]
+name = "Custom stdio server"
+arguments = []

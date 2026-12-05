@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from local_mcp import MCPError, server_config
 from relay_harness import Harness, RelayError
@@ -18,7 +19,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "mcp_server.py"
 
 class ConfigTests(unittest.TestCase):
     def test_matlab_preset_controls_telemetry_and_session(self) -> None:
-        config = server_config("matlab", "server.exe", [], 30, "matlab", Path("C:\\repo"), "C:\\MATLAB")
+        config = server_config("matlab", "server.exe", [], 30, "matlab", Path("C:\\repo"), {"matlab_root": "C:\\MATLAB"})
         self.assertIn("--disable-telemetry=true", config.args)
         self.assertIn("--matlab-session-mode=new", config.args)
         self.assertIn("--initial-working-folder=C:\\repo", config.args)
@@ -27,6 +28,67 @@ class ConfigTests(unittest.TestCase):
             server_config("matlab", "server.exe", ["--disable-telemetry=false"], 30, "matlab", Path("C:\\repo"))
         with self.assertRaises(MCPError):
             server_config("bad/name", "server.exe", [], 30, "custom", Path("."))
+
+    def test_saved_settings_reuse_current_repository_without_automatic_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first_repo, second_repo = root / "first", root / "second"
+            for repo in (first_repo, second_repo):
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            state = root / "state"
+            harness = Harness(state)
+            first = harness.start(str(first_repo), "First")
+            with patch("relay_harness.LocalMCP") as client:
+                client.return_value.tools.return_value = []
+                harness.connect_mcp(first, "matlab", "server.exe", ["--extra"], 30, "matlab",
+                                    {"matlab_root": "C:\\MATLAB"}, save_for_reuse=True)
+                self.assertEqual(client.call_count, 1)
+                harness.close()
+            restarted = Harness(state)
+            second = restarted.start(str(second_repo), "Second")
+            self.assertEqual(len(restarted.saved_mcp_servers()), 1)
+            self.assertEqual(second.mcp_servers, [])
+            with patch("relay_harness.LocalMCP") as client:
+                client.return_value.tools.return_value = []
+                restarted.start_saved_mcp(second, "matlab")
+                config = client.call_args.args[0]
+                self.assertIn(f"--initial-working-folder={second_repo}", config.args)
+                self.assertNotIn(f"--initial-working-folder={first_repo}", config.args)
+                self.assertIn("--matlab-root=C:\\MATLAB", config.args)
+                self.assertIn("--extra", config.args)
+                restarted.close()
+            restarted.forget_saved_mcp("matlab")
+            self.assertEqual(Harness(state).saved_mcp_servers(), [])
+            self.assertEqual(second.mcp_servers[0].name, "matlab")
+
+    def test_duplicate_saved_server_does_not_replace_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            harness = Harness(root / "state")
+            first = harness.start(str(root), "First")
+            with patch("relay_harness.LocalMCP") as client:
+                client.return_value.tools.return_value = []
+                harness.connect_mcp(first, "server", "first.exe", [], save_for_reuse=True)
+                second = harness.start(str(root), "Second")
+                with self.assertRaisesRegex(RelayError, "already exists"):
+                    harness.connect_mcp(second, "server", "other.exe", [], save_for_reuse=True)
+                self.assertEqual(harness.saved_mcp_servers()[0].command, "first.exe")
+                harness.close()
+
+    def test_invalid_saved_toml_reports_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = root / "settings"
+            settings.mkdir()
+            (settings / "mcp-servers.toml").write_text(
+                '[[servers]]\nname = "bad"\ncommand = 42\nargs = []\ntimeout = 30\npreset = "custom"\n',
+                encoding="utf-8",
+            )
+            harness = Harness(root / "state", settings)
+            with self.assertRaisesRegex(RelayError, "Could not read saved MCP servers"):
+                harness.saved_mcp_servers()
 
 
 @unittest.skipUnless(HAS_MCP, "Install requirements-mcp.txt to run MCP integration tests")
@@ -88,6 +150,21 @@ class MCPTests(unittest.TestCase):
         self.propose()
         result = self.harness.execute_command(self.session, self.session.pending_commands[-1].id)
         self.assertEqual(result["mcp_result"]["structuredContent"]["count"], 1)
+
+    def test_saved_server_starts_in_another_repository(self) -> None:
+        self.harness.connect_mcp(self.session, "saved", sys.executable, [str(FIXTURE)],
+                                 timeout=5, save_for_reuse=True)
+        other = Path(self.temp.name) / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        second = self.harness.start(str(other), "Other repository")
+        self.assertEqual(second.mcp_servers, [])
+        self.harness.start_saved_mcp(second, "saved")
+        self.harness.process_response(second, json.dumps({
+            "action": "call_mcp_tool", "server": "saved", "tool": "increment", "arguments": {"value": 1},
+        }))
+        result = self.harness.execute_command(second, second.pending_commands[-1].id)
+        self.assertEqual(Path(result["mcp_result"]["structuredContent"]["cwd"]), other)
 
     def test_tool_error_keeps_connection_but_transport_error_is_unknown(self) -> None:
         self.propose("fail")
