@@ -1,0 +1,547 @@
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import shlex
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+
+class RelayError(Exception):
+    pass
+
+
+def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise RelayError("Git CLI was not found. Install Git and ensure 'git' is on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RelayError("Git command timed out.") from exc
+    if check and result.returncode != 0:
+        raise RelayError(result.stderr.strip() or "Git command failed.")
+    return result
+
+
+def validate_repo(repo_value: str) -> Path:
+    repo = Path(repo_value).expanduser().resolve()
+    if not repo.exists() or not repo.is_dir():
+        raise RelayError("Repository path does not exist or is not a directory.")
+    run_git(repo, "rev-parse", "--is-inside-work-tree")
+    return repo
+
+
+def safe_repo_path(repo: Path, value: str) -> Path:
+    if not value or "\x00" in value:
+        raise RelayError("Invalid empty or NUL-containing path.")
+    candidate = (repo / value).resolve()
+    try:
+        candidate.relative_to(repo.resolve())
+    except ValueError as exc:
+        raise RelayError(f"Path escapes the repository: {value}") from exc
+    return candidate
+
+
+def discover_repository(repo: Path, limit: int = 2000) -> tuple[list[str], list[str]]:
+    output = run_git(
+        repo,
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ).stdout
+    names = [name for name in output.split("\x00") if name]
+    directories: set[str] = set()
+    for name in names:
+        parts = name.replace("\\", "/").split("/")
+        for index in range(1, len(parts)):
+            directories.add("/".join(parts[:index]) + "/")
+    names = sorted(set(names), key=str.lower)
+    dirs = sorted(directories, key=str.lower)
+    if len(names) > limit:
+        names = names[:limit]
+    return names, dirs
+
+
+def read_text_file(repo: Path, value: str, max_bytes: int = 2_000_000) -> str:
+    path = safe_repo_path(repo, value)
+    if not path.exists():
+        raise RelayError(f"File does not exist: {value}")
+    if not path.is_file():
+        raise RelayError(f"Path is not a file: {value}")
+    if path.stat().st_size > max_bytes:
+        raise RelayError(f"File is too large (> {max_bytes} bytes): {value}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise RelayError(f"File is not UTF-8 text: {value}") from exc
+
+
+def directory_listing(repo: Path, value: str = "") -> str:
+    base = safe_repo_path(repo, value or ".")
+    if not base.exists() or not base.is_dir():
+        raise RelayError(f"Directory does not exist: {value or '.'}")
+
+    files, dirs = discover_repository(repo)
+    prefix = "" if not value else value.replace("\\", "/").strip("/") + "/"
+    immediate_dirs: set[str] = set()
+    immediate_files: set[str] = set()
+    for directory in dirs:
+        if directory.startswith(prefix):
+            remainder = directory[len(prefix):]
+            if remainder and "/" not in remainder.rstrip("/"):
+                immediate_dirs.add(remainder.rstrip("/") + "/")
+    for name in files:
+        normalized = name.replace("\\", "/")
+        if normalized.startswith(prefix):
+            remainder = normalized[len(prefix):]
+            if remainder and "/" not in remainder:
+                immediate_files.add(remainder)
+    items = sorted(immediate_dirs, key=str.lower) + sorted(immediate_files, key=str.lower)
+    return "\n".join(items) if items else "(empty)"
+
+
+def extract_actions(text: str) -> list[dict[str, Any]]:
+    actions: list[dict[str, Any]] = []
+
+    # Prefer fenced JSON and tolerate one or more action objects.
+    lines = text.splitlines()
+    in_fence = False
+    fence_lines: list[str] = []
+    fence_language = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```") and not in_fence:
+            in_fence = True
+            fence_language = stripped[3:].strip().lower()
+            fence_lines = []
+        elif stripped.startswith("```") and in_fence:
+            in_fence = False
+            payload = "\n".join(fence_lines).strip()
+            if fence_language in ("", "json") and payload:
+                actions.extend(decode_action_payload(payload))
+        elif in_fence:
+            fence_lines.append(line)
+
+    if not actions:
+        stripped = text.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            actions.extend(decode_action_payload(stripped))
+    return actions
+
+
+def decode_action_payload(payload: str) -> list[dict[str, Any]]:
+    try:
+        value = json.loads(payload)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(value, dict):
+        if "actions" in value and isinstance(value["actions"], list):
+            return [item for item in value["actions"] if isinstance(item, dict)]
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def unified_diff(repo: Path, path: str, before: str, after: str) -> str:
+    fromfile = f"a/{path}"
+    tofile = f"b/{path}"
+    return "".join(difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=fromfile,
+        tofile=tofile,
+    ))
+
+
+def diff_for_change(repo: Path, path: str, change_type: str, content: str, diff_text: str) -> str:
+    target = safe_repo_path(repo, path)
+    if change_type == "replace":
+        before = target.read_text(encoding="utf-8") if target.exists() else ""
+        return unified_diff(repo, path.replace("\\", "/"), before, content)
+    if change_type == "unified_diff":
+        return diff_text
+    raise RelayError("Change type must be 'replace' or 'unified_diff'.")
+
+
+@dataclass
+class Change:
+    id: str
+    path: str
+    type: str
+    content: str = ""
+    diff: str = ""
+    preview: str = ""
+
+
+@dataclass
+class CommandProposal:
+    id: str
+    command: str | list[str]
+    cwd: str
+    status: str = "pending"
+    approved: bool = False
+    result: dict[str, Any] | None = None
+
+
+@dataclass
+class Iteration:
+    number: int
+    response: str
+    actions: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class Session:
+    id: str
+    repo: str
+    task: str = ""
+    iterations: list[Iteration] = field(default_factory=list)
+    pending_changes: list[Change] = field(default_factory=list)
+    pending_commands: list[CommandProposal] = field(default_factory=list)
+    approved_commands: list[dict[str, Any]] = field(default_factory=list)
+    modified_files: list[str] = field(default_factory=list)
+    snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    prompt: str = ""
+
+
+class Harness:
+    def __init__(self, state_dir: Path):
+        self.state_dir = state_dir
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions: dict[str, Session] = {}
+
+    def session_path(self, session_id: str) -> Path:
+        return self.state_dir / f"{session_id}.json"
+
+    def load(self, session_id: str) -> Session:
+        if session_id in self.sessions:
+            return self.sessions[session_id]
+        path = self.session_path(session_id)
+        if not path.exists():
+            raise RelayError("Session not found.")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        session = Session(
+            id=data["id"],
+            repo=data["repo"],
+            task=data.get("task", ""),
+            prompt=data.get("prompt", ""),
+            modified_files=data.get("modified_files", []),
+            snapshots=data.get("snapshots", {}),
+            approved_commands=data.get("approved_commands", []),
+            iterations=[Iteration(**item) for item in data.get("iterations", [])],
+            pending_changes=[Change(**item) for item in data.get("pending_changes", [])],
+            pending_commands=[CommandProposal(**item) for item in data.get("pending_commands", [])],
+        )
+        self.sessions[session.id] = session
+        return session
+
+    def save(self, session: Session) -> None:
+        self.sessions[session.id] = session
+        path = self.session_path(session.id)
+        data = {
+            "id": session.id,
+            "repo": session.repo,
+            "task": session.task,
+            "prompt": session.prompt,
+            "iterations": [vars(item) for item in session.iterations],
+            "pending_changes": [vars(item) for item in session.pending_changes],
+            "pending_commands": [vars(item) for item in session.pending_commands],
+            "approved_commands": session.approved_commands,
+            "modified_files": session.modified_files,
+            "snapshots": session.snapshots,
+        }
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def start(self, repo_value: str, task: str) -> Session:
+        repo = validate_repo(repo_value)
+        session = Session(id=str(uuid.uuid4()), repo=str(repo), task=task)
+        self.save(session)
+        session.prompt = self.build_prompt(session)
+        self.save(session)
+        return session
+
+    def build_prompt(self, session: Session) -> str:
+        repo = Path(session.repo)
+        files, dirs = discover_repository(repo)
+        tree_items = dirs + files
+        tree = "\n".join(tree_items[:2000]) if tree_items else "(empty repository)"
+
+        context_parts = [
+            "# Local Coding Agent Task",
+            "",
+            f"Repository: `{repo}`",
+            "",
+            "## Task",
+            session.task or "(No task provided)",
+            "",
+            "## Repository structure",
+            "```text",
+            tree,
+            "```",
+            "",
+            "## Required response format",
+            "Return one or more actions in a ```json fenced block.",
+            "",
+            "Actions:",
+            "- Request files: `{\\\"action\\\":\\\"request_files\\\",\\\"paths\\\":[\\\"src/app.py\\\"]}`",
+            "- Request directory: `{\\\"action\\\":\\\"request_listing\\\",\\\"path\\\":\\\"src\\\"}`",
+            "- Replace file: `{\\\"action\\\":\\\"replace_file\\\",\\\"path\\\":\\\"src/app.py\\\",\\\"content\\\":\\\"complete file text\\\"}`",
+            '- Unified diff: `{\\\"action\\\":\\\"apply_diff\\\",\\\"path\\\":\\\"src/app.py\\\",\\\"diff\\\":\\\"...git-compatible unified diff...\\\"}`',
+            "- Propose command: `{\\\"action\\\":\\\"run_command\\\",\\\"command\\\":\\\"python -m pytest\\\",\\\"cwd\\\":\\\".\\\"}`",
+            "- Complete: `{\\\"action\\\":\\\"complete\\\",\\\"summary\\\":\\\"What changed and validation performed\\\"}`",
+            "",
+            "You may include an explanatory analysis outside the JSON block.",
+            "Do not claim completion unless required validation has passed.",
+            "",
+            "## Iteration state",
+            f"Iteration: {len(session.iterations)}",
+            f"Modified files: {', '.join(session.modified_files) if session.modified_files else '(none)'}",
+        ]
+
+        for index, iteration in enumerate(session.iterations[-5:], start=max(1, len(session.iterations) - 4)):
+            context_parts.extend(["", f"### Iteration {index}", "```text", iteration.response[:12000], "```"])
+        for command in session.pending_commands:
+            if command.result:
+                context_parts.extend([
+                    "",
+                    "### Command result",
+                    f"Command: {command.command}",
+                    f"Exit code: {command.result.get('exit_code')}",
+                    f"Duration: {command.result.get('duration_seconds')} seconds",
+                    "```text",
+                    command.result.get("stdout", "")[-8000:] +
+                    ("\n" if command.result.get("stdout") and command.result.get("stderr") else "") +
+                    command.result.get("stderr", "")[-8000:],
+                    "```",
+                ])
+        return "\n".join(context_parts)
+
+    def process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
+        actions = extract_actions(response)
+        session.iterations.append(Iteration(
+            number=len(session.iterations) + 1,
+            response=response,
+            actions=actions,
+        ))
+
+        repo = Path(session.repo)
+        messages: list[dict[str, Any]] = []
+        for action in actions:
+            kind = action.get("action")
+            try:
+                if kind == "request_files":
+                    for value in action.get("paths", []):
+                        if not isinstance(value, str):
+                            continue
+                        content = read_text_file(repo, value)
+                        messages.append({"type": "file", "path": value, "content": content})
+                elif kind == "request_listing":
+                    value = action.get("path", "")
+                    listing = directory_listing(repo, value)
+                    messages.append({"type": "listing", "path": value or ".", "content": listing})
+                elif kind in ("replace_file", "apply_diff"):
+                    path = action.get("path")
+                    if not isinstance(path, str):
+                        raise RelayError("Change action requires a string path.")
+                    if kind == "replace_file":
+                        content = action.get("content")
+                        if not isinstance(content, str):
+                            raise RelayError("replace_file requires string content.")
+                        preview = diff_for_change(repo, path, "replace", content, "")
+                        change = Change(
+                            id=str(uuid.uuid4()),
+                            path=path,
+                            type="replace",
+                            content=content,
+                            preview=preview,
+                        )
+                    else:
+                        diff_text = action.get("diff")
+                        if not isinstance(diff_text, str):
+                            raise RelayError("apply_diff requires string diff.")
+                        preview = diff_for_change(repo, path, "unified_diff", "", diff_text)
+                        change = Change(
+                            id=str(uuid.uuid4()),
+                            path=path,
+                            type="unified_diff",
+                            diff=diff_text,
+                            preview=preview,
+                        )
+                    session.pending_changes.append(change)
+                    messages.append({"type": "change", "change": vars(change)})
+                elif kind == "run_command":
+                    command = action.get("command")
+                    cwd = action.get("cwd", ".")
+                    if not isinstance(command, (str, list)) or not isinstance(cwd, str):
+                        raise RelayError("run_command requires command and string cwd.")
+                    if isinstance(command, list) and not all(isinstance(part, str) for part in command):
+                        raise RelayError("Command argv must contain only strings.")
+                    proposal = CommandProposal(
+                        id=str(uuid.uuid4()),
+                        command=command,
+                        cwd=cwd,
+                    )
+                    session.pending_commands.append(proposal)
+                    messages.append({"type": "command", "command": vars(proposal)})
+                elif kind == "complete":
+                    messages.append({"type": "complete", "summary": action.get("summary", "")})
+                else:
+                    messages.append({"type": "error", "message": f"Unknown action: {kind}"})
+            except RelayError as exc:
+                messages.append({"type": "error", "message": str(exc)})
+
+        session.prompt = self.build_prompt(session)
+        self.save(session)
+        return messages
+
+    def apply_pending_changes(self, session: Session) -> list[str]:
+        repo = Path(session.repo)
+        applied: list[str] = []
+        for change in list(session.pending_changes):
+            target = safe_repo_path(repo, change.path)
+            if target.exists():
+                old = target.read_bytes()
+            else:
+                old = None
+            if change.path not in session.snapshots:
+                session.snapshots[change.path] = {
+                    "exists": old is not None,
+                    "bytes": old.hex() if old is not None else None,
+                }
+
+            if change.type == "replace":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(change.content, encoding="utf-8", newline="")
+            else:
+                diff_bytes = change.diff.encode("utf-8")
+                self.validate_unified_diff(repo, change.diff)
+                result = subprocess.run(
+                    ["git", "-C", str(repo), "apply", "--check", "--recount", "-"],
+                    input=diff_bytes,
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    raise RelayError("Unified diff failed validation: " + result.stderr.decode("utf-8", "replace").strip())
+                result = subprocess.run(
+                    ["git", "-C", str(repo), "apply", "--recount", "-"],
+                    input=diff_bytes,
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    raise RelayError("Could not apply unified diff: " + result.stderr.decode("utf-8", "replace").strip())
+
+            if change.path not in session.modified_files:
+                session.modified_files.append(change.path)
+            applied.append(change.path)
+            session.pending_changes.remove(change)
+        session.prompt = self.build_prompt(session)
+        self.save(session)
+        return applied
+
+    def validate_unified_diff(self, repo: Path, diff_text: str) -> None:
+        paths: list[str] = []
+        for line in diff_text.splitlines():
+            if line.startswith("+++ ") or line.startswith("--- "):
+                value = line[4:].split("\t", 1)[0].strip()
+                if value == "/dev/null":
+                    continue
+                if value.startswith(("a/", "b/")):
+                    value = value[2:]
+                if value.startswith(("/", "\\")):
+                    raise RelayError(f"Unified diff contains an absolute path: {value}")
+                paths.append(value)
+        for value in paths:
+            safe_repo_path(repo, value)
+
+    def rollback(self, session: Session) -> list[str]:
+        repo = Path(session.repo)
+        restored: list[str] = []
+        for path, snapshot in list(session.snapshots.items()):
+            target = safe_repo_path(repo, path)
+            if snapshot["exists"]:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bytes.fromhex(snapshot["bytes"]))
+            elif target.exists():
+                if target.is_file():
+                    target.unlink()
+            restored.append(path)
+        session.snapshots = {}
+        session.modified_files = []
+        session.prompt = self.build_prompt(session)
+        self.save(session)
+        return restored
+
+    def command_signature(self, command: str | list[str], cwd: str) -> dict[str, Any]:
+        return {"command": command, "cwd": cwd}
+
+    def execute_command(self, session: Session, proposal_id: str) -> dict[str, Any]:
+        proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)
+        if proposal is None:
+            raise RelayError("Command proposal not found.")
+        cwd = safe_repo_path(Path(session.repo), proposal.cwd)
+        if not cwd.exists() or not cwd.is_dir():
+            raise RelayError(f"Command working directory does not exist: {proposal.cwd}")
+
+        if isinstance(proposal.command, str):
+            if os.name == "nt":
+                argv = shlex.split(proposal.command, posix=False)
+            else:
+                argv = shlex.split(proposal.command)
+        else:
+            argv = proposal.command
+        if not argv:
+            raise RelayError("Command is empty.")
+
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+            )
+            exit_code = result.returncode
+            stdout = result.stdout
+            stderr = result.stderr
+        except subprocess.TimeoutExpired as exc:
+            exit_code = -1
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = (exc.stderr if isinstance(exc.stderr, str) else "") + "\nCommand timed out after 600 seconds."
+        except FileNotFoundError as exc:
+            exit_code = -1
+            stdout = ""
+            stderr = f"Executable not found: {exc}"
+
+        output = {
+            "exit_code": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+            "duration_seconds": round(time.monotonic() - started, 3),
+        }
+        proposal.status = "executed"
+        proposal.approved = True
+        proposal.result = output
+        signature = self.command_signature(proposal.command, proposal.cwd)
+        if signature not in session.approved_commands:
+            session.approved_commands.append(signature)
+        session.prompt = self.build_prompt(session)
+        self.save(session)
+        return output
