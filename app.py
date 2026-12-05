@@ -347,7 +347,11 @@ class Handler(BaseHTTPRequestHandler):
   <div>
     <div class="card">
       <h2>Prompt to copy into chatbot</h2>
-      <textarea class="prompt" readonly>{e(session.prompt)}</textarea>
+      <textarea id="prompt" class="prompt" readonly>{e(session.prompt)}</textarea>
+      <div class="row">
+        <button id="copy-prompt" type="button">Copy prompt</button>
+        <span id="copy-status" role="status" aria-live="polite"></span>
+      </div>
     </div>
     <div class="card">
       <h2>Paste chatbot response</h2>
@@ -361,6 +365,22 @@ class Handler(BaseHTTPRequestHandler):
     {message_html}
   </div>
 </div>
+<script>
+  const promptText = document.getElementById("prompt");
+  const copyStatus = document.getElementById("copy-status");
+  document.getElementById("copy-prompt").addEventListener("click", async () => {{
+    try {{
+      await navigator.clipboard.writeText(promptText.value);
+      copyStatus.textContent = "Prompt copied.";
+      copyStatus.className = "success";
+    }} catch (error) {{
+      promptText.focus();
+      promptText.select();
+      copyStatus.textContent = "Could not copy. The prompt is selected for manual copying.";
+      copyStatus.className = "error";
+    }}
+  }});
+</script>
 """
         self.send_html(body)
 

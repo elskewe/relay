@@ -20,7 +20,7 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 ## Workflow
 
 1. Enter a repository path or use **Browse...** to select a folder, then enter a coding task.
-2. Copy the generated prompt into the chatbot.
+2. Use **Copy prompt** to copy the generated prompt into the chatbot.
 3. Paste the chatbot response back into Relay.
 4. Relay executes file/directory requests and queues changes or commands.
 5. Review diffs and approve changes before they are applied.
