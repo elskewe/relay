@@ -7,7 +7,7 @@ Relay is a lightweight, local-only coding-agent harness for manually using an ex
 - Windows 11 or another supported desktop OS
 - Python 3.11+
 - Git on `PATH`
-- No third-party Python packages
+- No third-party Python packages for the base harness; MCP support is optional.
 
 ## Run
 
@@ -58,3 +58,92 @@ Supported actions:
 - `apply_diff`: `path`, `diff`
 - `run_command`: `command`, `cwd`
 - `complete`: `summary`
+
+## Local MCP servers (optional)
+
+Install MCP support in the Python environment you use to run Relay:
+
+```powershell
+python -m pip install -r requirements-mcp.txt
+python app.py
+```
+
+In a session, expand **Local MCP servers > Connect a local server**:
+
+1. Choose **MATLAB** or **Custom stdio server**.
+2. Enter a name and the path to a trusted local server executable. Arguments
+   are a JSON array of strings, not a shell command.
+3. Review the settings and click **Approve server startup and connect**.
+4. Copy the updated initial prompt or follow-up into the chatbot. It contains
+   the tool names/descriptions and explains how to request schemas.
+
+Relay keeps each stdio connection alive across rounds. Server configuration is
+saved locally; servers do **not** start automatically after Relay restarts.
+Use **Reconnect** to start them again. Disconnect when no longer needed.
+To correct executable settings, disconnect and **Remove saved configuration**,
+then connect again with the corrected settings.
+Server stderr and connection diagnostics go to Relay's terminal.
+
+The chatbot can request selected tool schemas without running tools:
+
+```json
+{"action":"request_mcp_tools","server":"matlab","tools":["run_matlab_test_file"]}
+```
+
+It can then propose a call:
+
+```json
+{"action":"call_mcp_tool","server":"matlab","tool":"run_matlab_test_file","arguments":{"script_path":"C:\\Projects\\MyProject\\tests\\testExample.m"}}
+```
+
+Relay validates the arguments against the tool's input schema, displays them,
+and requires **Approve tool call** before executing. Tool calls share the
+command running-state UI and round summary; their text, structured content,
+and other content blocks are preserved in the result and the next follow-up.
+Only the latest round's results are included, not the entire tool catalog on
+every turn. Binary/image content is retained as MCP data; a text-only chatbot
+may not be able to interpret those blocks.
+
+### MATLAB setup
+
+Download the Windows executable from the official
+[MATLAB MCP Server releases](https://github.com/matlab/matlab-mcp-server/releases).
+MATLAB R2021a+ and an appropriate MATLAB license are required. Install MATLAB
+on the execution computer; optionally specify its installation folder in
+Relay's form if it is not on `PATH`.
+
+The MATLAB preset appends `--disable-telemetry=true`,
+`--matlab-session-mode=new`, and `--initial-working-folder=<repository>`.
+These settings cannot be overridden through the extra arguments field.
+It starts a separate MATLAB session instead of attaching to someone else's
+running session. MATLAB starts lazily on the first tool call by default.
+Follow the [MathWorks licensing and usage requirements](https://github.com/matlab/matlab-mcp-server#licensing-and-usage):
+the server must not be shared by multiple users.
+
+### Safety and limitations
+
+- Starting an MCP server executes its program. Trust and inspect it first.
+- Every tool call requires approval, even when a tool claims to be read-only.
+- Arbitrary MATLAB code and other tools can modify files, execute commands,
+  or use the network **outside the repository**. MCP roots and the initial
+  working folder are context, not a sandbox.
+- Relay cannot preview or roll back tool side effects. Existing rollback
+  covers only the harness's approved file changes.
+- A successful MCP response means only that the tool did not report an error;
+  the chatbot must interpret test results before declaring validation complete.
+- Timeouts or broken connections may leave unknown side effects; Relay never
+  automatically retries a call. Check MATLAB/server state before retrying.
+- Only local stdio transport and tools are supported. Remote HTTP servers,
+  resources, prompts, and server-requested LLM sampling are not implemented.
+- External JSON schema references are rejected rather than fetched.
+- Browser requests from other origins are rejected, including server startup
+  and tool approval requests.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+MCP integration tests use a local fixture server, not MATLAB. They run when
+the optional dependencies are installed; otherwise they are explicitly skipped.

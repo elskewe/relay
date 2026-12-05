@@ -5,11 +5,13 @@ import time
 import unittest
 import json
 import urllib.parse
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 import app
+from local_mcp import ServerConfig
 from relay_harness import Change, CommandProposal, Iteration, Session
 
 
@@ -136,6 +138,44 @@ class SessionPageTests(unittest.TestCase):
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.status, 200)
         self.assertEqual(session.pending_commands[0].iteration_number, 4)
+
+    def test_mcp_approval_previews_arguments_and_warns_about_side_effects(self) -> None:
+        session = Session(
+            id="test", repo="repo", iterations=[Iteration(number=1, response="")],
+            mcp_servers=[ServerConfig(name="matlab", command="server.exe", args=[], status="connected")],
+            pending_commands=[CommandProposal(
+                id="tool", command="MCP matlab/evaluate_matlab_code", cwd=".", iteration_number=1,
+                mcp_server="matlab", mcp_tool="evaluate_matlab_code",
+                mcp_arguments={"code": "<unsafe>"},
+            )],
+        )
+        page = self.page_for(session)
+        self.assertIn("Approve tool call", page)
+        self.assertIn("&lt;unsafe&gt;", page)
+        self.assertIn("cannot preview or roll back tool side effects", page)
+        self.assertIn("matlab: connected", page)
+        self.assertIn("Approve server startup and connect", page)
+        command = session.pending_commands[0]
+        command.status = "executed"
+        command.result = {"exit_code": 0, "duration_seconds": 1, "mcp_result": {
+            "isError": False, "content": [{"type": "text", "text": "<result>"}],
+        }}
+        page = self.page_for(session)
+        self.assertIn("MCP completed (no tool error reported)", page)
+        self.assertIn("&lt;result&gt;", page)
+        command.result["mcp_result"]["outcomeUnknown"] = True
+        self.assertIn("Not all command outcomes are known.", self.page_for(session))
+
+    def test_cross_origin_server_startup_is_blocked(self) -> None:
+        request = urllib.request.Request(
+            self.url.replace("/session?id=test", "/mcp-connect"),
+            data=b"session=test", headers={"Origin": "https://untrusted.example"},
+        )
+        with patch.object(app.HARNESS, "connect_mcp") as connect:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request)
+            self.assertEqual(caught.exception.code, 403)
+            connect.assert_not_called()
 
 
 if __name__ == "__main__":

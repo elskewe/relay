@@ -110,6 +110,11 @@ def command_status_text(command: CommandProposal) -> str:
         return "Outcome unknown: Relay cannot confirm whether this command is still running."
     if command.status == "executed" and command.result:
         result = command.result
+        if "mcp_result" in result:
+            if result["mcp_result"].get("outcomeUnknown"):
+                return f"MCP outcome unknown ({result['duration_seconds']}s); check the result before retrying."
+            outcome = "MCP tool reported an error" if result["mcp_result"].get("isError") else "MCP completed (no tool error reported)"
+            return f"{outcome}, {result['duration_seconds']}s."
         if result.get("started") is False:
             return f"Could not start ({result['duration_seconds']}s)."
         if result.get("started") is None and result["exit_code"] == -1:
@@ -117,6 +122,59 @@ def command_status_text(command: CommandProposal) -> str:
         outcome = "Succeeded" if result["exit_code"] == 0 else "Failed"
         return f"{outcome} (exit code {result['exit_code']}, {result['duration_seconds']}s)."
     return "Awaiting approval."
+
+
+def mcp_panel(session: Session) -> str:
+    parts = ['<div class="card"><h2>Local MCP servers</h2>']
+    parts.append("<p>Only connect trusted local servers. Starting a server runs its executable. "
+                 "Tool calls require separate approval and are not sandboxed.</p>")
+    for config in session.mcp_servers:
+        parts.append(f"<h3>{h(config.name)}: {h(config.status)}</h3>")
+        if config.error:
+            parts.append(f'<p class="error">{h(config.error)}</p>')
+        tool_list = "".join(f"<li>{h(tool['name'])}</li>" for tool in config.tools)
+        parts.append(f'<details><summary>Server configuration and tools</summary><pre>'
+                     f'{h(config.command)}\n{h(json.dumps(config.args, indent=2))}</pre>'
+                     f'<ul>{tool_list}</ul></details>')
+        operation = "disconnect" if config.status == "connected" else "reconnect"
+        parts.append(f"""
+<form method="post" action="/mcp-{operation}">
+  <input type="hidden" name="session" value="{e(session.id)}">
+  <input type="hidden" name="server" value="{e(config.name)}">
+  <button type="submit">{operation.capitalize()} {h(config.name)}</button>
+</form>
+""")
+        if config.status == "disconnected":
+            parts.append(f"""
+<form method="post" action="/mcp-remove">
+  <input type="hidden" name="session" value="{e(session.id)}">
+  <input type="hidden" name="server" value="{e(config.name)}">
+  <button type="submit">Remove saved configuration</button>
+</form>
+""")
+    parts.append(f"""
+<details>
+  <summary>Connect a local server</summary>
+  <form method="post" action="/mcp-connect">
+    <input type="hidden" name="session" value="{e(session.id)}">
+    <label>Preset
+      <select name="preset"><option value="matlab">MATLAB</option><option value="custom">Custom stdio server</option></select>
+    </label>
+    <p>MATLAB preset: server telemetry off, a new MATLAB session, and this repository as its initial folder.
+       A MATLAB license and R2021a+ are required.</p>
+    <label>Server name<input name="name" value="matlab" required></label>
+    <label>Local executable<input name="command" placeholder="C:\\tools\\matlab-mcp-server-windows-x64.exe" required></label>
+    <label>Arguments (JSON array)<input name="args" value="[]" required></label>
+    <label>MATLAB installation folder (optional; MATLAB preset only)<input name="matlab_root" placeholder="C:\\Program Files\\MATLAB\\R2026a"></label>
+    <label>Tool timeout (seconds)<input type="number" name="timeout" value="600" min="1" max="86400" required></label>
+    <p>Review the executable and arguments before connecting. Custom servers may use the network;
+       local stdio transport does not restrict their behavior.</p>
+    <button type="submit">Approve server startup and connect</button>
+  </form>
+</details>
+</div>
+""")
+    return "\n".join(parts)
 
 
 def current_round_summary(session: Session) -> str:
@@ -136,6 +194,8 @@ def current_round_summary(session: Session) -> str:
         elif command.status == "pending":
             counts["awaiting approval"] += 1
         elif command.status != "executed" or result is None:
+            counts["outcome unknown"] += 1
+        elif result.get("mcp_result", {}).get("outcomeUnknown"):
             counts["outcome unknown"] += 1
         elif result.get("started") is False:
             counts["could not start"] += 1
@@ -217,6 +277,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        origin = self.headers.get("Origin")
+        if (origin is not None and origin != f"http://{self.headers.get('Host')}") or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self.send_html('<div class="card error">Cross-origin requests are not allowed.</div>', HTTPStatus.FORBIDDEN)
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/pick-directory":
             self.handle_pick_directory()
@@ -247,6 +311,25 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.load(sid)
                 HARNESS.execute_command(session, proposal_id)
                 self.send_redirect("/session?id=" + sid)
+            elif parsed.path in ("/mcp-connect", "/mcp-reconnect", "/mcp-disconnect", "/mcp-remove"):
+                sid = values["session"]
+                session = HARNESS.load(sid)
+                if parsed.path == "/mcp-connect":
+                    try:
+                        timeout = int(values.get("timeout", "600"))
+                    except ValueError as exc:
+                        raise RelayError("Tool timeout must be an integer number of seconds.") from exc
+                    HARNESS.connect_mcp(
+                        session, values["name"], values["command"], json.loads(values.get("args", "[]")),
+                        timeout, values.get("preset", "custom"), values.get("matlab_root", ""),
+                    )
+                elif parsed.path == "/mcp-reconnect":
+                    HARNESS.reconnect_mcp(session, values["server"])
+                elif parsed.path == "/mcp-disconnect":
+                    HARNESS.disconnect_mcp(session, values["server"])
+                else:
+                    HARNESS.remove_mcp(session, values["server"])
+                self.send_redirect("/session?id=" + sid)
             elif parsed.path == "/reuse":
                 sid = values["session"]
                 command_index = int(values["command_index"])
@@ -265,8 +348,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_redirect("/session?id=" + sid)
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
-        except (RelayError, KeyError, json.JSONDecodeError) as exc:
-            self.send_html(f'<div class="card error"><h2>Operation failed</h2><pre>{h(exc)}</pre><p><a href="/">Back</a></p></div>', HTTPStatus.BAD_REQUEST)
+        except (RelayError, KeyError, json.JSONDecodeError, OSError) as exc:
+            back = "/session?id=" + urllib.parse.quote(values["session"]) if "session" in values else "/"
+            self.send_html(f'<div class="card error"><h2>Operation failed</h2><pre>{h(exc)}</pre><p><a href="{e(back)}">Back</a></p></div>', HTTPStatus.BAD_REQUEST)
 
     def handle_pick_directory(self) -> None:
         if self.headers.get_content_type() != "application/json":
@@ -341,8 +425,9 @@ class Handler(BaseHTTPRequestHandler):
         message_html = ""
         if latest:
             for result in latest.request_results:
-                if result["type"] in ("file", "listing"):
-                    message_html += f'<li>{h(result["type"].capitalize())}: <code>{h(result["path"])}</code> included in the follow-up.</li>'
+                if result["type"] in ("file", "listing", "mcp_schema"):
+                    label = "MCP tool schema" if result["type"] == "mcp_schema" else result["type"].capitalize()
+                    message_html += f'<li>{h(label)}: <code>{h(result["path"])}</code> included in the follow-up.</li>'
                 elif result["type"] == "error":
                     message_html += f'<li class="error">{h(result["message"])}</li>'
             for error in latest.errors:
@@ -393,12 +478,21 @@ class Handler(BaseHTTPRequestHandler):
                     commands_html += f"""
 <section data-command-id="{e(command.id)}" data-command-status="{e(command.status)}">
 <h4>{h(command.command)}</h4>
-<p>Working directory: <code>{h(command.cwd)}</code></p>
+<p>{"MCP server: " + h(command.mcp_server) if command.mcp_server else "Working directory: <code>" + h(command.cwd) + "</code>"}</p>
 <p class="command-status" role="status">{h(command_status_text(command))}</p>
 """
+                    if command.mcp_server is not None:
+                        commands_html += (
+                            "<p class=\"error\">This tool may execute arbitrary code or change files outside the repository. "
+                            "Relay cannot preview or roll back tool side effects. Review all arguments.</p>"
+                            f"<pre>{h(json.dumps(command.mcp_arguments, ensure_ascii=False, indent=2))}</pre>"
+                        )
                     if command.status == "executed" and command.result:
                         result = command.result
-                        commands_html += f"""
+                        if "mcp_result" in result:
+                            commands_html += f"<details><summary>MCP result</summary><pre>{h(json.dumps(result['mcp_result'], ensure_ascii=False, indent=2))}</pre></details>"
+                        else:
+                            commands_html += f"""
 <pre>STDOUT\n{h(result['stdout'])}\n\nSTDERR\n{h(result['stderr'])}</pre>
 """
                     elif command.status != "running":
@@ -406,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
 <form method="post" action="/execute" class="row command-form">
   <input type="hidden" name="session" value="{e(sid)}">
   <input type="hidden" name="proposal" value="{e(command.id)}">
-  <input class="primary" type="submit" value="{'Approve and retry' if command.status == 'interrupted' else 'Approve and execute'}" {'disabled' if is_running else ''}>
+  <input class="primary" type="submit" value="{'Approve and retry' if command.status == 'interrupted' else 'Approve tool call' if command.mcp_server else 'Approve and execute'}" {'disabled' if is_running else ''}>
 </form>
 """
                     commands_html += "</section>"
@@ -468,6 +562,7 @@ class Handler(BaseHTTPRequestHandler):
       {rollback_html}
     </div>
     <div id="approved-commands">{approved_html}</div>
+    <div id="mcp-panel">{mcp_panel(session)}</div>
   </div>
   <div>
     <div id="next-step" class="card next-step"><h2>Next step</h2><p>{h(next_step)}</p></div>
@@ -538,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         const updated = new DOMParser().parseFromString(await page.text(), "text/html");
         const preview = document.querySelector("#prompt-panel details");
         const wasOpen = preview && preview.open;
-        for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel"]) {{
+        for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel", "mcp-panel"]) {{
           document.getElementById(id).innerHTML = updated.getElementById(id).innerHTML;
         }}
         const newPreview = document.querySelector("#prompt-panel details");
@@ -603,6 +698,7 @@ def main() -> None:
         pass
     finally:
         server.server_close()
+        HARNESS.close()
 
 
 if __name__ == "__main__":

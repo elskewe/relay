@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from local_mcp import LocalMCP, MCPError, ServerConfig, server_config, validate_arguments
+
 
 class RelayError(Exception):
     pass
@@ -231,6 +233,9 @@ class CommandProposal:
     result: dict[str, Any] | None = None
     started_at: float | None = None
     iteration_number: int | None = None
+    mcp_server: str | None = None
+    mcp_tool: str | None = None
+    mcp_arguments: dict[str, Any] | None = None
 
 
 @dataclass
@@ -255,6 +260,8 @@ class Session:
     modified_files: list[str] = field(default_factory=list)
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     prompt: str = ""
+    mcp_servers: list[ServerConfig] = field(default_factory=list)
+    mcp_updates: list[str] = field(default_factory=list)
 
 
 class Harness:
@@ -263,6 +270,118 @@ class Harness:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
+        self.mcp_connections: dict[tuple[str, str], LocalMCP] = {}
+
+    def close(self) -> None:
+        failures = []
+        for key, connection in list(self.mcp_connections.items()):
+            try:
+                connection.close()
+                del self.mcp_connections[key]
+            except MCPError as exc:
+                failures.append(f"{key[1]}: {exc}")
+        if failures:
+            raise RelayError("MCP shutdown failed: " + "; ".join(failures))
+
+    def connect_mcp(
+        self, session: Session, name: str, command: str, args: object,
+        timeout: int = 600, preset: str = "custom", matlab_root: str = "",
+    ) -> None:
+        try:
+            config = server_config(name, command, args, timeout, preset, Path(session.repo), matlab_root)
+        except MCPError as exc:
+            raise RelayError(str(exc)) from exc
+        with self.lock:
+            if any(item.status == "running" for item in session.pending_commands):
+                raise RelayError("Wait for execution to finish before changing MCP connections.")
+            if any(item.name == name for item in session.mcp_servers):
+                raise RelayError("That server name already exists; disconnect or reconnect it instead.")
+            session.mcp_servers.append(config)
+            self.save(session)
+        self.reconnect_mcp(session, name)
+
+    def reconnect_mcp(self, session: Session, name: str) -> None:
+        with self.lock:
+            config = self.mcp_config(session, name)
+            if any(item.status == "running" for item in session.pending_commands):
+                raise RelayError("Wait for execution to finish before reconnecting an MCP server.")
+            if config.status == "connecting":
+                raise RelayError("This server is already connecting.")
+            old = self.mcp_connections.pop((session.id, name), None)
+            config.status = "connecting"
+            config.error = ""
+            self.save(session)
+        try:
+            if old is not None:
+                old.close()
+            connection = LocalMCP(config, Path(session.repo))
+            tools = connection.tools()
+        except (MCPError, OSError) as exc:
+            with self.lock:
+                config.status = "disconnected"
+                config.error = str(exc)
+                self.save(session)
+            raise RelayError(str(exc)) from exc
+        with self.lock:
+            config.tools = tools
+            config.status = "connected"
+            self.mcp_connections[(session.id, name)] = connection
+            session.mcp_updates.append(self.mcp_catalog(config))
+            session.prompt = self.build_prompt(session)
+            self.save(session)
+
+    def disconnect_mcp(self, session: Session, name: str) -> None:
+        with self.lock:
+            config = self.mcp_config(session, name)
+            if config.status == "connecting" or any(item.status == "running" for item in session.pending_commands):
+                raise RelayError("Wait for connection/execution to finish before disconnecting.")
+            connection = self.mcp_connections.get((session.id, name))
+            if connection is not None:
+                try:
+                    connection.close()
+                except MCPError as exc:
+                    raise RelayError(str(exc)) from exc
+                del self.mcp_connections[(session.id, name)]
+            config.status = "disconnected"
+            session.mcp_updates.append(f"MCP server {name} was disconnected; its tools are unavailable.")
+            session.prompt = self.build_prompt(session)
+            self.save(session)
+
+    def remove_mcp(self, session: Session, name: str) -> None:
+        with self.lock:
+            config = self.mcp_config(session, name)
+            if config.status != "disconnected" or (session.id, name) in self.mcp_connections:
+                raise RelayError("Disconnect the MCP server before removing its configuration.")
+            session.mcp_servers.remove(config)
+            self.save(session)
+
+    def mcp_config(self, session: Session, name: str) -> ServerConfig:
+        config = next((item for item in session.mcp_servers if item.name == name), None)
+        if config is None:
+            raise RelayError(f"Unknown MCP server: {name}")
+        return config
+
+    def mcp_catalog(self, config: ServerConfig) -> str:
+        catalog = [{"name": tool["name"], "description": tool.get("description", "")} for tool in config.tools]
+        return (
+            f"### Local MCP server: {config.name}\n"
+            + fenced_text(json.dumps(catalog, ensure_ascii=False, indent=2), "json")
+            + '\nRequest schemas before proposing calls: '
+            + f'{{"action":"request_mcp_tools","server":"{config.name}","tools":["tool_name"]}}\n'
+            + 'Propose a call: {"action":"call_mcp_tool","server":"'
+            + config.name + '","tool":"tool_name","arguments":{}}\n'
+            + "Every call requires user approval. Tool calls can modify files or execute code outside the repository; "
+            + "they are not sandboxed and Relay cannot preview or roll back those side effects."
+        )
+
+    def mcp_tool(self, session: Session, server: str, name: str) -> dict[str, Any]:
+        config = self.mcp_config(session, server)
+        if config.status != "connected":
+            raise RelayError(f"MCP server {server} is disconnected. Reconnect it first.")
+        tool = next((item for item in config.tools if item["name"] == name), None)
+        if tool is None:
+            raise RelayError(f"Unknown tool on {server}: {name}")
+        return tool
 
     def session_path(self, session_id: str) -> Path:
         return self.state_dir / f"{session_id}.json"
@@ -289,8 +408,15 @@ class Harness:
             iterations=[Iteration(**item) for item in data.get("iterations", [])],
             pending_changes=[Change(**item) for item in data.get("pending_changes", [])],
             pending_commands=[CommandProposal(**item) for item in data.get("pending_commands", [])],
+            mcp_servers=[ServerConfig(**item) for item in data.get("mcp_servers", [])],
+            mcp_updates=data.get("mcp_updates", []),
         )
         migrated = False
+        for config in session.mcp_servers:
+            if config.status != "disconnected":
+                config.status = "disconnected"
+                session.mcp_updates.append(f"MCP server {config.name} is disconnected after Relay restarted. Reconnect it manually.")
+                migrated = True
         for raw, iteration in zip(data.get("iterations", [])[-5:], session.iterations[-5:]):
             if "request_results" not in raw:
                 for action in iteration.actions:
@@ -346,6 +472,8 @@ class Harness:
             "approved_commands": session.approved_commands,
             "modified_files": session.modified_files,
             "snapshots": session.snapshots,
+            "mcp_servers": [vars(item) for item in session.mcp_servers],
+            "mcp_updates": session.mcp_updates,
         }
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -360,11 +488,13 @@ class Harness:
     def build_prompt(self, session: Session) -> str:
         if session.iterations:
             iteration = session.iterations[-1]
-            context_parts: list[str] = []
+            context_parts: list[str] = list(session.mcp_updates)
             for result in iteration.request_results:
                 if result.get("recovered"):
                     context_parts.extend(["Requested content recovered from the current repository state.", ""])
-                if result["type"] == "error":
+                if result["type"] == "mcp_schema":
+                    context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
+                elif result["type"] == "error":
                     context_parts.extend([f"File or listing request failed: {result['message']}", ""])
                 else:
                     context_parts.extend([
@@ -384,6 +514,14 @@ class Harness:
                     context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
                 elif event["type"] == "command":
                     result = event["result"]
+                    if "mcp_result" in result:
+                        context_parts.extend([
+                            f"### MCP result: {event['command']}",
+                            f"Duration: {result['duration_seconds']} seconds",
+                            fenced_text(json.dumps(result["mcp_result"], ensure_ascii=False, indent=2), "json"),
+                            "",
+                        ])
+                        continue
                     label = "Previously recorded command result" if event.get("recovered") else "Command result"
                     context_parts.extend([
                         f"### {label}",
@@ -439,6 +577,9 @@ class Harness:
             "You may include an explanatory analysis outside the JSON block.",
             "Do not claim completion unless required validation has passed.",
         ]
+        for config in session.mcp_servers:
+            if config.status == "connected":
+                context_parts.extend(["", self.mcp_catalog(config)])
         return "\n".join(context_parts)
 
     def process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
@@ -455,6 +596,7 @@ class Harness:
             actions=actions,
         )
         session.iterations.append(iteration)
+        session.mcp_updates = []
 
         repo = Path(session.repo)
         messages: list[dict[str, Any]] = []
@@ -499,6 +641,33 @@ class Harness:
                         )
                     session.pending_changes.append(change)
                     messages.append({"type": "change", "change": vars(change)})
+                elif kind == "request_mcp_tools":
+                    server = action.get("server")
+                    names = action.get("tools")
+                    if not isinstance(server, str) or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                        raise RelayError("request_mcp_tools requires a server and list of tool names.")
+                    for name in names:
+                        tool = self.mcp_tool(session, server, name)
+                        result = {"type": "mcp_schema", "path": f"{server}/{name}",
+                                  "content": json.dumps(tool, ensure_ascii=False, indent=2)}
+                        iteration.request_results.append(result)
+                        messages.append(result)
+                elif kind == "call_mcp_tool":
+                    server, name, arguments = action.get("server"), action.get("tool"), action.get("arguments", {})
+                    if not isinstance(server, str) or not isinstance(name, str) or not isinstance(arguments, dict):
+                        raise RelayError("call_mcp_tool requires server, tool, and an arguments object.")
+                    tool = self.mcp_tool(session, server, name)
+                    try:
+                        validate_arguments(tool, arguments)
+                    except MCPError as exc:
+                        raise RelayError(str(exc)) from exc
+                    proposal = CommandProposal(
+                        id=str(uuid.uuid4()), command=f"MCP {server}/{name}", cwd=".",
+                        iteration_number=iteration.number, mcp_server=server,
+                        mcp_tool=name, mcp_arguments=arguments,
+                    )
+                    session.pending_commands.append(proposal)
+                    messages.append({"type": "command", "command": vars(proposal)})
                 elif kind == "run_command":
                     command = action.get("command")
                     cwd = action.get("cwd", ".")
@@ -625,8 +794,22 @@ class Harness:
             if not cwd.exists() or not cwd.is_dir():
                 raise RelayError(f"Command working directory does not exist: {proposal.cwd}")
 
+            connection = None
+            if proposal.mcp_server is not None:
+                if proposal.mcp_tool is None or proposal.mcp_arguments is None:
+                    raise RelayError("MCP proposal is missing its tool or arguments.")
+                tool = self.mcp_tool(session, proposal.mcp_server, proposal.mcp_tool)
+                try:
+                    validate_arguments(tool, proposal.mcp_arguments)
+                except MCPError as exc:
+                    raise RelayError(str(exc)) from exc
+                connection = self.mcp_connections.get((session.id, proposal.mcp_server))
+                if connection is None:
+                    raise RelayError("MCP server connection is unavailable. Reconnect it first.")
             try:
-                if isinstance(proposal.command, str):
+                if connection is not None:
+                    argv = [proposal.command] if isinstance(proposal.command, str) else proposal.command
+                elif isinstance(proposal.command, str):
                     argv = shlex.split(proposal.command, posix=os.name != "nt")
                 else:
                     argv = proposal.command
@@ -651,6 +834,27 @@ class Harness:
                 raise
 
         started = time.monotonic()
+        if connection is not None:
+            assert proposal.mcp_tool is not None and proposal.mcp_arguments is not None
+            assert proposal.mcp_server is not None
+            try:
+                mcp_result = connection.call(proposal.mcp_tool, proposal.mcp_arguments)
+                output = {
+                    "exit_code": 1 if mcp_result.get("isError") else 0,
+                    "stdout": "", "stderr": "", "duration_seconds": round(time.monotonic() - started, 3),
+                    "started": True, "mcp_result": mcp_result,
+                }
+            except (MCPError, OSError) as exc:
+                with self.lock:
+                    config = self.mcp_config(session, proposal.mcp_server)
+                    config.status = "disconnected"
+                    config.error = str(exc)
+                output = {
+                    "exit_code": -1, "stdout": "", "stderr": str(exc),
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                    "started": None, "mcp_result": {"isError": True, "error": str(exc), "outcomeUnknown": True},
+                }
+            return self.finish_command(session, proposal, output)
         command_started: bool | None = True
         try:
             result = subprocess.run(
@@ -688,12 +892,15 @@ class Harness:
             "duration_seconds": round(time.monotonic() - started, 3),
             "started": command_started,
         }
+        return self.finish_command(session, proposal, output)
+
+    def finish_command(self, session: Session, proposal: CommandProposal, output: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             proposal.status = "executed"
             proposal.started_at = None
             proposal.result = output
             signature = self.command_signature(proposal.command, proposal.cwd)
-            if signature not in session.approved_commands:
+            if proposal.mcp_server is None and signature not in session.approved_commands:
                 session.approved_commands.append(signature)
             if session.iterations:
                 session.iterations[-1].events.append({
