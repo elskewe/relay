@@ -3,6 +3,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -96,7 +97,8 @@ def directory_listing(repo: Path, value: str = "") -> str:
         raise RelayError(f"Directory does not exist: {value or '.'}")
 
     files, dirs = discover_repository(repo)
-    prefix = "" if not value else value.replace("\\", "/").strip("/") + "/"
+    relative = base.relative_to(repo.resolve()).as_posix()
+    prefix = "" if relative == "." else relative + "/"
     immediate_dirs: set[str] = set()
     immediate_files: set[str] = set()
     for directory in dirs:
@@ -112,6 +114,30 @@ def directory_listing(repo: Path, value: str = "") -> str:
                 immediate_files.add(remainder)
     items = sorted(immediate_dirs, key=str.lower) + sorted(immediate_files, key=str.lower)
     return "\n".join(items) if items else "(empty)"
+
+
+def retrieve_request(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+    kind = action.get("action")
+    if kind == "request_files":
+        paths = action.get("paths")
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            return [{"type": "error", "message": "request_files requires a list of string paths."}]
+        results = []
+        for path in paths:
+            try:
+                results.append({"type": "file", "path": path, "content": read_text_file(repo, path)})
+            except (RelayError, OSError) as exc:
+                results.append({"type": "error", "message": str(exc)})
+        return results
+    if kind == "request_listing":
+        path = action.get("path", "")
+        if not isinstance(path, str):
+            return [{"type": "error", "message": "request_listing requires a string path."}]
+        try:
+            return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path)}]
+        except (RelayError, OSError) as exc:
+            return [{"type": "error", "message": str(exc)}]
+    return []
 
 
 def extract_actions(text: str) -> list[dict[str, Any]]:
@@ -141,6 +167,12 @@ def extract_actions(text: str) -> list[dict[str, Any]]:
         if stripped.startswith("{") or stripped.startswith("["):
             actions.extend(decode_action_payload(stripped))
     return actions
+
+
+def fenced_text(content: str, language: str = "") -> str:
+    longest_run = max((len(run) for run in re.findall(r"`+", content)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}{language}\n{content}\n{fence}"
 
 
 def decode_action_payload(payload: str) -> list[dict[str, Any]]:
@@ -203,6 +235,9 @@ class Iteration:
     number: int
     response: str
     actions: list[dict[str, Any]] = field(default_factory=list)
+    request_results: list[dict[str, str]] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -247,6 +282,32 @@ class Harness:
             pending_changes=[Change(**item) for item in data.get("pending_changes", [])],
             pending_commands=[CommandProposal(**item) for item in data.get("pending_commands", [])],
         )
+        migrated = False
+        for raw, iteration in zip(data.get("iterations", [])[-5:], session.iterations[-5:]):
+            if "request_results" not in raw:
+                for action in iteration.actions:
+                    results = retrieve_request(Path(session.repo), action)
+                    for result in results:
+                        result["recovered"] = "true"
+                    iteration.request_results.extend(results)
+                migrated = migrated or bool(iteration.request_results)
+        if session.iterations and "events" not in data["iterations"][-1]:
+            iteration = session.iterations[-1]
+            if session.modified_files:
+                iteration.events.append({"type": "current_files", "paths": list(session.modified_files)})
+            for command in session.pending_commands:
+                if command.result:
+                    iteration.events.append({
+                        "type": "command",
+                        "command": command.command,
+                        "cwd": command.cwd,
+                        "result": command.result,
+                        "recovered": True,
+                    })
+            migrated = True
+        if migrated:
+            session.prompt = self.build_prompt(session)
+            self.save(session)
         self.sessions[session.id] = session
         return session
 
@@ -276,6 +337,51 @@ class Harness:
         return session
 
     def build_prompt(self, session: Session) -> str:
+        if session.iterations:
+            iteration = session.iterations[-1]
+            context_parts: list[str] = []
+            for result in iteration.request_results:
+                if result.get("recovered"):
+                    context_parts.extend(["Requested content recovered from the current repository state.", ""])
+                if result["type"] == "error":
+                    context_parts.extend([f"File or listing request failed: {result['message']}", ""])
+                else:
+                    context_parts.extend([
+                        f"### Requested {result['type']}: {result['path']}",
+                        fenced_text(result["content"]),
+                        "",
+                    ])
+            for error in iteration.errors:
+                context_parts.extend([f"Action could not be processed: {error}", ""])
+            for event in iteration.events:
+                if event["type"] in ("applied", "rollback", "current_files"):
+                    label = {
+                        "applied": "Approved changes applied",
+                        "rollback": "Changes rolled back",
+                        "current_files": "Previously modified files currently recorded",
+                    }[event["type"]]
+                    context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
+                elif event["type"] == "command":
+                    result = event["result"]
+                    label = "Previously recorded command result" if event.get("recovered") else "Command result"
+                    context_parts.extend([
+                        f"### {label}",
+                        f"Command: {event['command']}",
+                        f"Working directory: {event['cwd']}",
+                        f"Exit code: {result['exit_code']}",
+                        f"Duration: {result['duration_seconds']} seconds",
+                        "STDOUT:",
+                        fenced_text(result["stdout"][-8000:], "text"),
+                        "STDERR:",
+                        fenced_text(result["stderr"][-8000:], "text"),
+                        "",
+                    ])
+            if session.pending_changes:
+                context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
+            if any(command.status != "executed" for command in session.pending_commands):
+                context_parts.extend(["Proposed commands are awaiting approval and have not yet been run.", ""])
+            return "\n".join(context_parts).strip()
+
         repo = Path(session.repo)
         files, dirs = discover_repository(repo)
         tree_items = dirs + files
@@ -298,62 +404,40 @@ class Harness:
             "Return one or more actions in a ```json fenced block.",
             "",
             "Actions:",
-            "- Request files: `{\\\"action\\\":\\\"request_files\\\",\\\"paths\\\":[\\\"src/app.py\\\"]}`",
-            "- Request directory: `{\\\"action\\\":\\\"request_listing\\\",\\\"path\\\":\\\"src\\\"}`",
-            "- Replace file: `{\\\"action\\\":\\\"replace_file\\\",\\\"path\\\":\\\"src/app.py\\\",\\\"content\\\":\\\"complete file text\\\"}`",
-            '- Unified diff: `{\\\"action\\\":\\\"apply_diff\\\",\\\"path\\\":\\\"src/app.py\\\",\\\"diff\\\":\\\"...git-compatible unified diff...\\\"}`',
-            "- Propose command: `{\\\"action\\\":\\\"run_command\\\",\\\"command\\\":\\\"python -m pytest\\\",\\\"cwd\\\":\\\".\\\"}`",
-            "- Complete: `{\\\"action\\\":\\\"complete\\\",\\\"summary\\\":\\\"What changed and validation performed\\\"}`",
+            '- Request files: `{"action":"request_files","paths":["src/app.py"]}`',
+            '- Request directory: `{"action":"request_listing","path":"src"}`',
+            '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
+            '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`',
+            '- Propose command: `{"action":"run_command","command":"python -m pytest","cwd":"."}`',
+            '- Complete: `{"action":"complete","summary":"What changed and validation performed"}`',
             "",
             "You may include an explanatory analysis outside the JSON block.",
             "Do not claim completion unless required validation has passed.",
-            "",
-            "## Iteration state",
-            f"Iteration: {len(session.iterations)}",
-            f"Modified files: {', '.join(session.modified_files) if session.modified_files else '(none)'}",
         ]
-
-        for index, iteration in enumerate(session.iterations[-5:], start=max(1, len(session.iterations) - 4)):
-            context_parts.extend(["", f"### Iteration {index}", "```text", iteration.response[:12000], "```"])
-        for command in session.pending_commands:
-            if command.result:
-                context_parts.extend([
-                    "",
-                    "### Command result",
-                    f"Command: {command.command}",
-                    f"Exit code: {command.result.get('exit_code')}",
-                    f"Duration: {command.result.get('duration_seconds')} seconds",
-                    "```text",
-                    command.result.get("stdout", "")[-8000:] +
-                    ("\n" if command.result.get("stdout") and command.result.get("stderr") else "") +
-                    command.result.get("stderr", "")[-8000:],
-                    "```",
-                ])
         return "\n".join(context_parts)
 
     def process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
         actions = extract_actions(response)
-        session.iterations.append(Iteration(
+        iteration = Iteration(
             number=len(session.iterations) + 1,
             response=response,
             actions=actions,
-        ))
+        )
+        session.iterations.append(iteration)
 
         repo = Path(session.repo)
         messages: list[dict[str, Any]] = []
+        if not actions:
+            error = "No valid actions found. Reply with actions in a JSON code block."
+            iteration.errors.append(error)
+            messages.append({"type": "error", "message": error})
         for action in actions:
             kind = action.get("action")
             try:
-                if kind == "request_files":
-                    for value in action.get("paths", []):
-                        if not isinstance(value, str):
-                            continue
-                        content = read_text_file(repo, value)
-                        messages.append({"type": "file", "path": value, "content": content})
-                elif kind == "request_listing":
-                    value = action.get("path", "")
-                    listing = directory_listing(repo, value)
-                    messages.append({"type": "listing", "path": value or ".", "content": listing})
+                if kind in ("request_files", "request_listing"):
+                    results = retrieve_request(repo, action)
+                    iteration.request_results.extend(results)
+                    messages.extend(results)
                 elif kind in ("replace_file", "apply_diff"):
                     path = action.get("path")
                     if not isinstance(path, str):
@@ -401,8 +485,11 @@ class Harness:
                 elif kind == "complete":
                     messages.append({"type": "complete", "summary": action.get("summary", "")})
                 else:
-                    messages.append({"type": "error", "message": f"Unknown action: {kind}"})
+                    error = f"Unknown action: {kind}"
+                    iteration.errors.append(error)
+                    messages.append({"type": "error", "message": error})
             except RelayError as exc:
+                iteration.errors.append(str(exc))
                 messages.append({"type": "error", "message": str(exc)})
 
         session.prompt = self.build_prompt(session)
@@ -449,6 +536,8 @@ class Harness:
                 session.modified_files.append(change.path)
             applied.append(change.path)
             session.pending_changes.remove(change)
+        if applied and session.iterations:
+            session.iterations[-1].events.append({"type": "applied", "paths": applied})
         session.prompt = self.build_prompt(session)
         self.save(session)
         return applied
@@ -482,6 +571,8 @@ class Harness:
             restored.append(path)
         session.snapshots = {}
         session.modified_files = []
+        if restored and session.iterations:
+            session.iterations[-1].events.append({"type": "rollback", "paths": restored})
         session.prompt = self.build_prompt(session)
         self.save(session)
         return restored
@@ -542,6 +633,10 @@ class Harness:
         signature = self.command_signature(proposal.command, proposal.cwd)
         if signature not in session.approved_commands:
             session.approved_commands.append(signature)
+        if session.iterations:
+            session.iterations[-1].events.append({
+                "type": "command", "command": proposal.command, "cwd": proposal.cwd, "result": output,
+            })
         session.prompt = self.build_prompt(session)
         self.save(session)
         return output

@@ -72,6 +72,9 @@ def layout(title: str, body: str) -> str:
     .path-row input {{ flex:1; min-width:0 }}
     pre {{ white-space:pre-wrap; overflow-wrap:anywhere; background:#f6f8fa; border:1px solid var(--border); border-radius:6px; padding:12px; max-height:420px; overflow:auto }}
     .prompt {{ min-height:420px }}
+    summary {{ cursor:pointer }}
+    .next-step {{ border-left:4px solid var(--accent) }}
+    @media (max-width: 760px) {{ .grid {{ grid-template-columns:1fr }} }}
     .error {{ color:var(--danger) }}
     .success {{ color:var(--ok) }}
     code {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace }}
@@ -142,9 +145,7 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/response":
                 sid = values["session"]
                 session = HARNESS.load(sid)
-                messages = HARNESS.process_response(session, values.get("response", ""))
-                session.last_messages = messages  # type: ignore[attr-defined]
-                HARNESS.save(session)
+                HARNESS.process_response(session, values.get("response", ""))
                 self.send_redirect("/session?id=" + sid)
             elif parsed.path == "/apply":
                 sid = values["session"]
@@ -251,21 +252,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(f'<div class="card error">{h(exc)}<br><a href="/">Start new session</a></div>', HTTPStatus.NOT_FOUND)
             return
 
-        messages = getattr(session, "last_messages", [])
+        latest = session.iterations[-1] if session.iterations else None
         message_html = ""
-        for message in messages:
-            if message["type"] == "file":
-                message_html += f'<div class="card"><h3>File requested: {h(message["path"])}</h3><pre>{h(message["content"])}</pre></div>'
-            elif message["type"] == "listing":
-                message_html += f'<div class="card"><h3>Listing: {h(message["path"])}</h3><pre>{h(message["content"])}</pre></div>'
-            elif message["type"] == "change":
-                message_html += f'<div class="card"><h3>Change queued: {h(message["change"]["path"])}</h3></div>'
-            elif message["type"] == "command":
-                message_html += f'<div class="card"><h3>Command queued</h3><pre>{h(message["command"]["command"])}</pre></div>'
-            elif message["type"] == "complete":
-                message_html += f'<div class="card success"><h3>LLM marked task complete</h3>{h(message["summary"])}</div>'
-            elif message["type"] == "error":
-                message_html += f'<div class="card error"><h3>Action error</h3><pre>{h(message["message"])}</pre></div>'
+        if latest:
+            for result in latest.request_results:
+                if result["type"] in ("file", "listing"):
+                    message_html += f'<li>{h(result["type"].capitalize())}: <code>{h(result["path"])}</code> included in the follow-up.</li>'
+                elif result["type"] == "error":
+                    message_html += f'<li class="error">{h(result["message"])}</li>'
+            for error in latest.errors:
+                message_html += f'<li class="error">{h(error)}</li>'
+            for action in latest.actions:
+                if action.get("action") == "complete":
+                    message_html += f'<li>Chatbot marked the task complete: {h(action.get("summary", ""))}</li>'
+        if message_html:
+            message_html = f'<div class="card"><h2>Latest response</h2><ul>{message_html}</ul></div>'
 
         changes_html = ""
         if session.pending_changes:
@@ -328,31 +329,52 @@ class Handler(BaseHTTPRequestHandler):
 </form>
 """
 
+        pending_commands = any(command.status != "executed" for command in session.pending_commands)
+        if session.pending_changes or pending_commands:
+            next_step = "Review and approve the pending changes and commands below, then copy the updated follow-up."
+        elif not latest:
+            next_step = "Copy the initial prompt into your chatbot, then paste its response below."
+        elif not session.prompt:
+            next_step = "No follow-up is needed. Review the chatbot's completion message below."
+        else:
+            next_step = "Copy the follow-up into the same chatbot conversation, then paste its response below."
+
+        prompt_label = "Initial prompt" if not latest else "Follow-up message"
+        prompt_html = f"""
+<div class="card">
+  <h2>{prompt_label}</h2>
+  <p>{"Includes the task, repository structure, and response format." if not latest else "Contains only new results and status since the latest chatbot response."}</p>
+  <div class="row">
+    <button id="copy-prompt" class="primary" type="button">Copy {prompt_label.lower()}</button>
+    <span id="copy-status" role="status" aria-live="polite"></span>
+  </div>
+  <details>
+    <summary>Preview {prompt_label.lower()}</summary>
+    <textarea id="prompt" class="prompt" aria-label="{prompt_label}" readonly>{e(session.prompt)}</textarea>
+  </details>
+</div>
+""" if session.prompt else ""
+
         body = f"""
 <div class="row"><h1>Relay session</h1><a href="/">New session</a></div>
 <div class="grid">
   <div>
     <div class="card">
-      <h2>Task</h2>
-      <pre>{h(session.task)}</pre>
+      <h2>Session</h2>
       <p><strong>Repository:</strong> <code>{h(session.repo)}</code></p>
       <p><strong>Iterations:</strong> {len(session.iterations)}</p>
       <p><strong>Modified files:</strong> {files_html}</p>
+      <details><summary>Task</summary><pre>{h(session.task)}</pre></details>
       {rollback_html}
     </div>
-    {changes_html}
-    {commands_html}
     {approved_html}
   </div>
   <div>
-    <div class="card">
-      <h2>Prompt to copy into chatbot</h2>
-      <textarea id="prompt" class="prompt" readonly>{e(session.prompt)}</textarea>
-      <div class="row">
-        <button id="copy-prompt" type="button">Copy prompt</button>
-        <span id="copy-status" role="status" aria-live="polite"></span>
-      </div>
-    </div>
+    <div class="card next-step"><h2>Next step</h2><p>{h(next_step)}</p></div>
+    {message_html}
+    {changes_html}
+    {commands_html}
+    {prompt_html}
     <div class="card">
       <h2>Paste chatbot response</h2>
       <form method="post" action="/response">
@@ -362,21 +384,22 @@ class Handler(BaseHTTPRequestHandler):
         <input class="primary" type="submit" value="Process response">
       </form>
     </div>
-    {message_html}
   </div>
 </div>
 <script>
   const promptText = document.getElementById("prompt");
   const copyStatus = document.getElementById("copy-status");
-  document.getElementById("copy-prompt").addEventListener("click", async () => {{
+  const copyButton = document.getElementById("copy-prompt");
+  if (copyButton) copyButton.addEventListener("click", async () => {{
     try {{
       await navigator.clipboard.writeText(promptText.value);
-      copyStatus.textContent = "Prompt copied.";
+      copyStatus.textContent = "Copied. Paste it into the same chatbot conversation.";
       copyStatus.className = "success";
     }} catch (error) {{
+      promptText.parentElement.open = true;
       promptText.focus();
       promptText.select();
-      copyStatus.textContent = "Could not copy. The prompt is selected for manual copying.";
+      copyStatus.textContent = "Could not copy. The message is selected for manual copying.";
       copyStatus.className = "error";
     }}
   }});
