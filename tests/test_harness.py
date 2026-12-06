@@ -31,6 +31,33 @@ class HarnessTests(unittest.TestCase):
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
 
+    def test_prompt_documents_registered_actions(self) -> None:
+        session = self.harness.start(str(self.root), "Inspect actions")
+        for spec in self.harness.action_registry().values():
+            if spec.requires_mcp:
+                self.assertNotIn(spec.render_prompt(), session.prompt)
+                continue
+            self.assertIn(spec.render_prompt(), session.prompt)
+
+    def test_action_handlers_preserve_results_before_an_error(self) -> None:
+        session = self.harness.start(str(self.root), "Request MCP schemas")
+        with patch.object(
+            self.harness,
+            "mcp_tool",
+            side_effect=[{"name": "first"}, RelayError("Unknown tool on test: missing")],
+        ):
+            messages = self.harness.process_response(
+                session,
+                json.dumps({
+                    "action": "request_mcp_tools",
+                    "server": "test",
+                    "tools": ["first", "missing"],
+                }),
+            )
+
+        self.assertEqual([message["type"] for message in messages], ["mcp_schema", "error"])
+        self.assertEqual(len(session.iterations[-1].request_results), 1)
+
     def test_path_validation_rejects_escape(self) -> None:
         with self.assertRaises(RelayError):
             safe_repo_path(self.root, "../outside.txt")

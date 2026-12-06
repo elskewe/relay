@@ -12,7 +12,7 @@ import tomllib
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from local_mcp import LocalMCP, MCPError, ServerConfig, server_config, validate_arguments
 
@@ -265,6 +265,19 @@ class Session:
     mcp_updates: list[str] = field(default_factory=list)
 
 
+ActionHandler = Callable[[Session, dict[str, Any], Iteration, list[dict[str, Any]]], None]
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    prompt: str
+    handler: ActionHandler
+    requires_mcp: bool = False
+
+    def render_prompt(self, server: str = "name", tool: str = "tool_name") -> str:
+        return self.prompt.replace("{server}", server).replace("{tool}", tool)
+
+
 @dataclass
 class SavedMCPServer:
     name: str
@@ -344,6 +357,9 @@ class Harness:
                     if matlab_root:
                         if not isinstance(item.get("args"), list):
                             raise ValueError("Expected a saved server argument list.")
+                        if any(isinstance(arg, str) and (arg == "--matlab-root" or arg.startswith("--matlab-root="))
+                               for arg in item["args"]):
+                            raise ValueError("Saved server has conflicting MATLAB root settings.")
                         item["args"] = [*item["args"], f"--matlab-root={matlab_root}"]
                     servers.append(SavedMCPServer(**item))
                 names: set[str] = set()
@@ -453,13 +469,15 @@ class Harness:
 
     def mcp_catalog(self, config: ServerConfig) -> str:
         catalog = [{"name": tool["name"], "description": tool.get("description", "")} for tool in config.tools]
+        action_registry = self.action_registry()
         return (
             f"### Local MCP server: {config.name}\n"
             + fenced_text(json.dumps(catalog, ensure_ascii=False, indent=2), "json")
-            + '\nRequest schemas before proposing calls: '
-            + f'{{"action":"request_mcp_tools","server":"{config.name}","tools":["tool_name"]}}\n'
-            + 'Propose a call: {"action":"call_mcp_tool","server":"'
-            + config.name + '","tool":"tool_name","arguments":{}}\n'
+            + "\n"
+            + action_registry["request_mcp_tools"].render_prompt(server=config.name)
+            + "\n"
+            + action_registry["call_mcp_tool"].render_prompt(server=config.name)
+            + "\n"
             + "Every call requires user approval. Tool calls can modify files or execute code outside the repository; "
             + "they are not sandboxed and Relay cannot preview or roll back those side effects."
         )
@@ -475,6 +493,44 @@ class Harness:
 
     def session_path(self, session_id: str) -> Path:
         return self.state_dir / f"{session_id}.json"
+
+    def action_registry(self) -> dict[str, ActionSpec]:
+        return {
+            "request_files": ActionSpec(
+                '- Request files: `{"action":"request_files","paths":["src/app.py"]}`',
+                self._handle_request_files,
+            ),
+            "request_listing": ActionSpec(
+                '- Request directory: `{"action":"request_listing","path":"src"}`',
+                self._handle_request_listing,
+            ),
+            "replace_file": ActionSpec(
+                '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
+                self._handle_replace_file,
+            ),
+            "apply_diff": ActionSpec(
+                '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`',
+                self._handle_apply_diff,
+            ),
+            "request_mcp_tools": ActionSpec(
+                'Request MCP tool schemas with `{"action":"request_mcp_tools","server":"{server}","tools":["{tool}"]}`.',
+                self._handle_request_mcp_tools,
+                requires_mcp=True,
+            ),
+            "call_mcp_tool": ActionSpec(
+                'Propose an MCP call with `{"action":"call_mcp_tool","server":"{server}","tool":"{tool}","arguments":{}}`.',
+                self._handle_call_mcp_tool,
+                requires_mcp=True,
+            ),
+            "run_command": ActionSpec(
+                '- Propose command: `{"action":"run_command","command":"python -m pytest","cwd":"."}`',
+                self._handle_run_command,
+            ),
+            "complete": ActionSpec(
+                '- Complete: `{"action":"complete","summary":"What changed and validation performed"}`',
+                self._handle_complete,
+            ),
+        }
 
     def load(self, session_id: str) -> Session:
         with self.lock:
@@ -639,6 +695,8 @@ class Harness:
         files, dirs = discover_repository(repo)
         tree_items = dirs + files
         tree = "\n".join(tree_items[:2000]) if tree_items else "(empty repository)"
+        action_registry = self.action_registry()
+        mcp_connected = any(server.status == "connected" for server in session.mcp_servers)
 
         context_parts = [
             "# Local Coding Agent Task",
@@ -657,12 +715,11 @@ class Harness:
             "Return one or more actions in a ```json fenced block.",
             "",
             "Actions:",
-            '- Request files: `{"action":"request_files","paths":["src/app.py"]}`',
-            '- Request directory: `{"action":"request_listing","path":"src"}`',
-            '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
-            '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`',
-            '- Propose command: `{"action":"run_command","command":"python -m pytest","cwd":"."}`',
-            '- Complete: `{"action":"complete","summary":"What changed and validation performed"}`',
+            *(
+                spec.render_prompt()
+                for spec in action_registry.values()
+                if not spec.requires_mcp or mcp_connected
+            ),
             "",
             "You may include an explanatory analysis outside the JSON block.",
             "Do not claim completion unless required validation has passed.",
@@ -688,97 +745,22 @@ class Harness:
         session.iterations.append(iteration)
         session.mcp_updates = []
 
-        repo = Path(session.repo)
         messages: list[dict[str, Any]] = []
+        action_registry = self.action_registry()
         if not actions:
             error = "No valid actions found. Reply with actions in a JSON code block."
             iteration.errors.append(error)
             messages.append({"type": "error", "message": error})
         for action in actions:
             kind = action.get("action")
+            spec = action_registry.get(kind) if isinstance(kind, str) else None
+            if spec is None:
+                error = f"Unknown action: {kind}"
+                iteration.errors.append(error)
+                messages.append({"type": "error", "message": error})
+                continue
             try:
-                if kind in ("request_files", "request_listing"):
-                    results = retrieve_request(repo, action)
-                    iteration.request_results.extend(results)
-                    messages.extend(results)
-                elif kind in ("replace_file", "apply_diff"):
-                    path = action.get("path")
-                    if not isinstance(path, str):
-                        raise RelayError("Change action requires a string path.")
-                    if kind == "replace_file":
-                        content = action.get("content")
-                        if not isinstance(content, str):
-                            raise RelayError("replace_file requires string content.")
-                        preview = diff_for_change(repo, path, "replace", content, "")
-                        change = Change(
-                            id=str(uuid.uuid4()),
-                            path=path,
-                            type="replace",
-                            content=content,
-                            preview=preview,
-                        )
-                    else:
-                        diff_text = action.get("diff")
-                        if not isinstance(diff_text, str):
-                            raise RelayError("apply_diff requires string diff.")
-                        preview = diff_for_change(repo, path, "unified_diff", "", diff_text)
-                        change = Change(
-                            id=str(uuid.uuid4()),
-                            path=path,
-                            type="unified_diff",
-                            diff=diff_text,
-                            preview=preview,
-                        )
-                    session.pending_changes.append(change)
-                    messages.append({"type": "change", "change": vars(change)})
-                elif kind == "request_mcp_tools":
-                    server = action.get("server")
-                    names = action.get("tools")
-                    if not isinstance(server, str) or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-                        raise RelayError("request_mcp_tools requires a server and list of tool names.")
-                    for name in names:
-                        tool = self.mcp_tool(session, server, name)
-                        result = {"type": "mcp_schema", "path": f"{server}/{name}",
-                                  "content": json.dumps(tool, ensure_ascii=False, indent=2)}
-                        iteration.request_results.append(result)
-                        messages.append(result)
-                elif kind == "call_mcp_tool":
-                    server, name, arguments = action.get("server"), action.get("tool"), action.get("arguments", {})
-                    if not isinstance(server, str) or not isinstance(name, str) or not isinstance(arguments, dict):
-                        raise RelayError("call_mcp_tool requires server, tool, and an arguments object.")
-                    tool = self.mcp_tool(session, server, name)
-                    try:
-                        validate_arguments(tool, arguments)
-                    except MCPError as exc:
-                        raise RelayError(str(exc)) from exc
-                    proposal = CommandProposal(
-                        id=str(uuid.uuid4()), command=f"MCP {server}/{name}", cwd=".",
-                        iteration_number=iteration.number, mcp_server=server,
-                        mcp_tool=name, mcp_arguments=arguments,
-                    )
-                    session.pending_commands.append(proposal)
-                    messages.append({"type": "command", "command": vars(proposal)})
-                elif kind == "run_command":
-                    command = action.get("command")
-                    cwd = action.get("cwd", ".")
-                    if not isinstance(command, (str, list)) or not isinstance(cwd, str):
-                        raise RelayError("run_command requires command and string cwd.")
-                    if isinstance(command, list) and not all(isinstance(part, str) for part in command):
-                        raise RelayError("Command argv must contain only strings.")
-                    proposal = CommandProposal(
-                        id=str(uuid.uuid4()),
-                        command=command,
-                        cwd=cwd,
-                        iteration_number=iteration.number,
-                    )
-                    session.pending_commands.append(proposal)
-                    messages.append({"type": "command", "command": vars(proposal)})
-                elif kind == "complete":
-                    messages.append({"type": "complete", "summary": action.get("summary", "")})
-                else:
-                    error = f"Unknown action: {kind}"
-                    iteration.errors.append(error)
-                    messages.append({"type": "error", "message": error})
+                spec.handler(session, action, iteration, messages)
             except RelayError as exc:
                 iteration.errors.append(str(exc))
                 messages.append({"type": "error", "message": str(exc)})
@@ -786,6 +768,125 @@ class Harness:
         session.prompt = self.build_prompt(session)
         self.save(session)
         return messages
+
+    def _handle_request_files(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        results = retrieve_request(Path(session.repo), action)
+        iteration.request_results.extend(results)
+        messages.extend(results)
+
+    def _handle_request_listing(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        results = retrieve_request(Path(session.repo), action)
+        iteration.request_results.extend(results)
+        messages.extend(results)
+
+    def _handle_replace_file(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        path = action.get("path")
+        content = action.get("content")
+        if not isinstance(path, str):
+            raise RelayError("Change action requires a string path.")
+        if not isinstance(content, str):
+            raise RelayError("replace_file requires string content.")
+        preview = diff_for_change(Path(session.repo), path, "replace", content, "")
+        change = Change(
+            id=str(uuid.uuid4()),
+            path=path,
+            type="replace",
+            content=content,
+            preview=preview,
+        )
+        session.pending_changes.append(change)
+        messages.append({"type": "change", "change": vars(change)})
+
+    def _handle_apply_diff(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        path = action.get("path")
+        diff_text = action.get("diff")
+        if not isinstance(path, str):
+            raise RelayError("Change action requires a string path.")
+        if not isinstance(diff_text, str):
+            raise RelayError("apply_diff requires string diff.")
+        preview = diff_for_change(Path(session.repo), path, "unified_diff", "", diff_text)
+        change = Change(
+            id=str(uuid.uuid4()),
+            path=path,
+            type="unified_diff",
+            diff=diff_text,
+            preview=preview,
+        )
+        session.pending_changes.append(change)
+        messages.append({"type": "change", "change": vars(change)})
+
+    def _handle_request_mcp_tools(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        server = action.get("server")
+        names = action.get("tools")
+        if not isinstance(server, str) or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise RelayError("request_mcp_tools requires a server and list of tool names.")
+        for name in names:
+            tool = self.mcp_tool(session, server, name)
+            result = {
+                "type": "mcp_schema",
+                "path": f"{server}/{name}",
+                "content": json.dumps(tool, ensure_ascii=False, indent=2),
+            }
+            iteration.request_results.append(result)
+            messages.append(result)
+
+    def _handle_call_mcp_tool(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        server = action.get("server")
+        name = action.get("tool")
+        arguments = action.get("arguments", {})
+        if not isinstance(server, str) or not isinstance(name, str) or not isinstance(arguments, dict):
+            raise RelayError("call_mcp_tool requires server, tool, and an arguments object.")
+        tool = self.mcp_tool(session, server, name)
+        try:
+            validate_arguments(tool, arguments)
+        except MCPError as exc:
+            raise RelayError(str(exc)) from exc
+        proposal = CommandProposal(
+            id=str(uuid.uuid4()),
+            command=f"MCP {server}/{name}",
+            cwd=".",
+            iteration_number=iteration.number,
+            mcp_server=server,
+            mcp_tool=name,
+            mcp_arguments=arguments,
+        )
+        session.pending_commands.append(proposal)
+        messages.append({"type": "command", "command": vars(proposal)})
+
+    def _handle_run_command(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        command = action.get("command")
+        cwd = action.get("cwd", ".")
+        if not isinstance(command, (str, list)) or not isinstance(cwd, str):
+            raise RelayError("run_command requires command and string cwd.")
+        if isinstance(command, list) and not all(isinstance(part, str) for part in command):
+            raise RelayError("Command argv must contain only strings.")
+        proposal = CommandProposal(
+            id=str(uuid.uuid4()),
+            command=command,
+            cwd=cwd,
+            iteration_number=iteration.number,
+        )
+        session.pending_commands.append(proposal)
+        messages.append({"type": "command", "command": vars(proposal)})
+
+    def _handle_complete(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        messages.append({"type": "complete", "summary": action.get("summary", "")})
 
     def apply_pending_changes(self, session: Session) -> list[str]:
         repo = Path(session.repo)
