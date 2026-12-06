@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,13 +32,33 @@ class HarnessTests(unittest.TestCase):
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
 
-    def test_prompt_documents_registered_actions(self) -> None:
+    def test_prompt_provides_usable_action_examples(self) -> None:
         session = self.harness.start(str(self.root), "Inspect actions")
-        for spec in self.harness.action_registry().values():
-            if spec.requires_mcp:
-                self.assertNotIn(spec.render_prompt(), session.prompt)
+        examples_by_action = {}
+        for match in re.finditer(r"\{", session.prompt):
+            try:
+                example, _ = json.JSONDecoder().raw_decode(session.prompt, match.start())
+            except json.JSONDecodeError:
                 continue
-            self.assertIn(spec.render_prompt(), session.prompt)
+            if isinstance(example, dict) and isinstance(example.get("action"), str):
+                examples_by_action[example["action"]] = example
+        required_fields = {
+            "request_files": {"paths": list},
+            "request_listing": {"path": str},
+            "search_files": {"query": str},
+            "replace_file": {"path": str, "content": str},
+            "apply_diff": {"path": str, "diff": str},
+            "run_command": {"command": (str, list)},
+            "complete": {"summary": str},
+        }
+        for action, fields in required_fields.items():
+            with self.subTest(action=action):
+                self.assertIn(action, examples_by_action)
+                for field, expected_type in fields.items():
+                    self.assertIn(field, examples_by_action[action])
+                    self.assertIsInstance(examples_by_action[action][field], expected_type)
+        self.assertNotIn("request_mcp_tools", examples_by_action)
+        self.assertNotIn("call_mcp_tool", examples_by_action)
 
     def test_action_handlers_preserve_results_before_an_error(self) -> None:
         session = self.harness.start(str(self.root), "Request MCP schemas")

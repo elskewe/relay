@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import app
 from relay_harness import RelayError
+
+HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
+if HAS_PLAYWRIGHT:
+    from playwright.sync_api import expect, sync_playwright
 
 
 class FolderPickerTests(unittest.TestCase):
@@ -87,13 +92,27 @@ class FolderPickerTests(unittest.TestCase):
                 self.assertEqual(json.load(response)["path"], "")
             self.assertEqual(picker.call_count, 2)
 
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "Install requirements-test.txt for browser tests")
     def test_index_wires_picker_to_repository_field(self) -> None:
-        with urllib.request.urlopen(self.url + "/") as response:
-            page = response.read().decode("utf-8")
-        self.assertIn('id="repo"', page)
-        self.assertIn('id="browse" type="button"', page)
-        self.assertIn('fetch("/pick-directory"', page)
-        self.assertIn("if (result.path) repo.value = result.path;", page)
+        initial = "C:\\Projects"
+        selected = "C:\\Projects\\my repo"
+        with patch.object(app, "pick_directory", side_effect=[selected, ""]) as picker:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                try:
+                    page = browser.new_page()
+                    page.goto(self.url + "/")
+                    repo = page.get_by_label("Repository path")
+                    browse = page.get_by_role("button", name="Browse...")
+                    repo.fill(initial)
+                    browse.click()
+                    expect(repo).to_have_value(selected)
+                    browse.click()
+                    expect(browse).to_be_enabled()
+                    expect(repo).to_have_value(selected)
+                    picker.assert_has_calls([call(initial), call(selected)])
+                finally:
+                    browser.close()
 
 
 if __name__ == "__main__":

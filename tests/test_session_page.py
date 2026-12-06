@@ -8,11 +8,45 @@ import urllib.parse
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from html.parser import HTMLParser
 from unittest.mock import patch
 
 import app
 from local_mcp import ServerConfig
 from relay_harness import Change, CommandProposal, Iteration, SavedMCPServer, Session
+
+
+class PageElements(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.details: list[dict[str, str | None]] = []
+        self.prompt_details: dict[str, str | None] | None = None
+        self.inputs: dict[str, dict[str, str | None]] = {}
+        self.round_summary = ""
+        self.in_round_summary = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "details":
+            self.details.append(attributes)
+        elif tag == "textarea" and attributes.get("id") == "prompt" and self.details:
+            self.prompt_details = self.details[-1]
+        elif tag == "input":
+            element_id = attributes.get("id")
+            if element_id:
+                self.inputs[element_id] = attributes
+        elif tag == "p" and attributes.get("id") == "round-summary":
+            self.in_round_summary = True
+
+    def handle_data(self, data: str) -> None:
+        if self.in_round_summary:
+            self.round_summary += data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "details" and self.details:
+            self.details.pop()
+        elif tag == "p":
+            self.in_round_summary = False
 
 
 class SessionPageTests(unittest.TestCase):
@@ -35,6 +69,11 @@ class SessionPageTests(unittest.TestCase):
             with urllib.request.urlopen(self.url) as response:
                 return response.read().decode("utf-8")
 
+    def round_summary_for(self, session: Session) -> str:
+        elements = PageElements()
+        elements.feed(self.page_for(session))
+        return elements.round_summary
+
     def test_follow_up_is_summarized_and_preview_collapsed(self) -> None:
         session = Session(
             id="test", repo="repo",
@@ -47,7 +86,11 @@ class SessionPageTests(unittest.TestCase):
         page = self.page_for(session)
         self.assertIn("Copy the follow-up into the same chatbot conversation", page)
         self.assertIn("<code>hello.txt</code> included in the follow-up", page)
-        self.assertIn("<details>\n    <summary>Preview follow-up message</summary>", page)
+        elements = PageElements()
+        elements.feed(page)
+        self.assertIsNotNone(elements.prompt_details)
+        assert elements.prompt_details is not None
+        self.assertNotIn("open", elements.prompt_details)
         self.assertEqual(page.count("unique file contents"), 1)
 
     def test_pending_changes_are_prioritized(self) -> None:
@@ -83,7 +126,9 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("A command is running", page)
         self.assertIn("Running (", page)
         self.assertIn("Output will appear when the command finishes", page)
-        self.assertIn('id="process-response" class="primary" type="submit" value="Process response" disabled', page)
+        elements = PageElements()
+        elements.feed(page)
+        self.assertIn("disabled", elements.inputs["process-response"])
         with patch.object(app.HARNESS, "load", return_value=session):
             with urllib.request.urlopen(self.url.replace("/session?", "/command-status?")) as response:
                 status = json.load(response)
@@ -113,17 +158,25 @@ class SessionPageTests(unittest.TestCase):
         self.assertLess(page.index("done test"), page.index("Round 1 (previous)"))
         self.assertLess(page.index("Round 1 (previous)"), page.index("old test"))
         self.assertLess(page.index("Earlier commands (round unknown)"), page.index("legacy test"))
-        self.assertIn("Not all commands have finished. 2 total: 1 succeeded, 1 awaiting approval.", page)
+        elements = PageElements()
+        elements.feed(page)
+        self.assertIn("2 total", elements.round_summary)
+        self.assertIn("1 succeeded", elements.round_summary)
+        self.assertIn("1 awaiting approval", elements.round_summary)
 
         session.pending_commands[-1].status = "executed"
         session.pending_commands[-1].result = {**result, "exit_code": 1, "started": True}
-        self.assertIn("All commands in this round were executed. 2 total: 1 succeeded, 1 failed.",
-                      self.page_for(session))
+        summary = self.round_summary_for(session)
+        self.assertIn("2 total", summary)
+        self.assertIn("1 succeeded", summary)
+        self.assertIn("1 failed", summary)
         session.pending_commands[-1].result = {**result, "exit_code": -1, "started": False}
-        self.assertIn("Not all commands were started. 2 total: 1 succeeded, 1 could not start.",
-                      self.page_for(session))
+        summary = self.round_summary_for(session)
+        self.assertIn("2 total", summary)
+        self.assertIn("1 succeeded", summary)
+        self.assertIn("1 could not start", summary)
         session.pending_commands[-1].status = "interrupted"
-        self.assertIn("Not all command outcomes are known.", self.page_for(session))
+        self.assertIn("1 outcome unknown", self.round_summary_for(session))
 
     def test_reused_command_belongs_to_current_round(self) -> None:
         session = Session(

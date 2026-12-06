@@ -162,3 +162,5 @@ python -m unittest discover -s tests -v
 
 MCP integration tests use a local fixture server, not MATLAB. They run when
 the optional dependencies are installed; otherwise they are explicitly skipped.
+The browser test is optional; to enable it, install `requirements-test.txt`
+and run `python -m playwright install chromium`.
