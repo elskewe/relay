@@ -119,8 +119,12 @@ may not be able to interpret those blocks.
 Download the Windows executable from the official
 [MATLAB MCP Server releases](https://github.com/matlab/matlab-mcp-server/releases).
 MATLAB R2021a+ and an appropriate MATLAB license are required. Install MATLAB
-on the execution computer; optionally specify its installation folder in
-Relay's form if it is not on `PATH`.
+on the execution computer. If needed, specify its installation folder in
+**Extra arguments**, using a TOML literal string:
+
+```toml
+['--matlab-root=C:\Program Files\MATLAB\R2026a']
+```
 
 The MATLAB preset appends `--disable-telemetry=true`,
 `--matlab-session-mode=new`, and `--initial-working-folder=<repository>`.

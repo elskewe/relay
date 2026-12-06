@@ -199,6 +199,26 @@ class SessionPageTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
             start.assert_called_once_with(session, "matlab")
 
+    def test_setup_passes_extra_matlab_arguments(self) -> None:
+        session = Session(id="test", repo="repo")
+        request = urllib.request.Request(
+            self.url.replace("/session?id=test", "/mcp-connect"),
+            data=urllib.parse.urlencode({
+                "session": "test", "name": "matlab", "command": "server.exe", "preset": "matlab",
+                "args": "['--matlab-root=C:\\Program Files\\MATLAB']", "timeout": "30",
+            }).encode(),
+        )
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[]), \
+             patch.object(app.HARNESS, "connect_mcp") as connect:
+            with urllib.request.urlopen(request) as response:
+                page = response.read().decode()
+            connect.assert_called_once_with(
+                session, "matlab", "server.exe", ["--matlab-root=C:\\Program Files\\MATLAB"],
+                30, "matlab", save_for_reuse=True,
+            )
+        self.assertNotIn('name="option_matlab_root"', page)
+
 
 if __name__ == "__main__":
     unittest.main()

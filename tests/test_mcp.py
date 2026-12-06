@@ -19,7 +19,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "mcp_server.py"
 
 class ConfigTests(unittest.TestCase):
     def test_matlab_preset_controls_telemetry_and_session(self) -> None:
-        config = server_config("matlab", "server.exe", [], 30, "matlab", Path("C:\\repo"), {"matlab_root": "C:\\MATLAB"})
+        config = server_config("matlab", "server.exe", ["--matlab-root=C:\\MATLAB"], 30, "matlab", Path("C:\\repo"))
         self.assertIn("--disable-telemetry=true", config.args)
         self.assertIn("--matlab-session-mode=new", config.args)
         self.assertIn("--initial-working-folder=C:\\repo", config.args)
@@ -41,8 +41,8 @@ class ConfigTests(unittest.TestCase):
             first = harness.start(str(first_repo), "First")
             with patch("relay_harness.LocalMCP") as client:
                 client.return_value.tools.return_value = []
-                harness.connect_mcp(first, "matlab", "server.exe", ["--extra"], 30, "matlab",
-                                    {"matlab_root": "C:\\MATLAB"}, save_for_reuse=True)
+                harness.connect_mcp(first, "matlab", "server.exe",
+                                    ["--extra", "--matlab-root=C:\\MATLAB"], 30, "matlab", save_for_reuse=True)
                 self.assertEqual(client.call_count, 1)
                 harness.close()
             restarted = Harness(state)
@@ -61,6 +61,27 @@ class ConfigTests(unittest.TestCase):
             restarted.forget_saved_mcp("matlab")
             self.assertEqual(Harness(state).saved_mcp_servers(), [])
             self.assertEqual(second.mcp_servers[0].name, "matlab")
+
+    def test_existing_matlab_root_option_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            harness = Harness(root / "state")
+            (harness.state_dir / "mcp-servers.toml").write_text(
+                '[[servers]]\nname = "matlab"\ncommand = "server.exe"\nargs = []\n'
+                'timeout = 30\npreset = "matlab"\noptions = { matlab_root = \'C:\\MATLAB\' }\n',
+                encoding="utf-8",
+            )
+            session = harness.start(str(root), "Legacy settings")
+            with patch("relay_harness.LocalMCP") as client:
+                client.return_value.tools.return_value = []
+                harness.start_saved_mcp(session, "matlab")
+                self.assertIn("--matlab-root=C:\\MATLAB", client.call_args.args[0].args)
+                harness.close()
+            saved = harness.saved_mcp_servers()
+            harness.save_mcp_servers(saved)
+            self.assertIn("--matlab-root=C:\\MATLAB", harness.saved_mcp_servers()[0].args)
+            self.assertNotIn("options =", (harness.state_dir / "mcp-servers.toml").read_text())
 
     def test_duplicate_saved_server_does_not_replace_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

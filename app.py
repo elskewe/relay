@@ -185,7 +185,7 @@ def mcp_panel(session: Session) -> str:
         parts.append(f"<h3>Saved server: {h(saved.name)}</h3>")
         parts.append(f"<details><summary>Saved settings</summary><pre>{h(saved.command)}\n"
                      f"Arguments: {h(saved.args)}\nPreset: {h(saved.preset)}\n"
-                     f"Options: {h(saved.options)}\nTimeout: {h(saved.timeout)}s</pre></details>")
+                     f"Timeout: {h(saved.timeout)}s</pre></details>")
         if saved.name not in session_names:
             parts.append(f"""
 <form method="post" action="/mcp-start-saved">
@@ -202,17 +202,10 @@ def mcp_panel(session: Session) -> str:
 </form>
 """)
     preset_options = "".join(
-        f'<option value="{e(item["id"])}" data-name="{e(item["default_name"])}" '
-        f'data-placeholder="{e(item["command_placeholder"])}">{h(item["label"])}</option>'
-        for item in PRESETS
+        f'<option value="{e(key)}">{h(item["name"])}</option>'
+        for key, item in PRESETS.items()
     )
-    descriptions = "".join(f'<li><strong>{h(item["label"])}:</strong> {h(item["description"])}</li>' for item in PRESETS)
-    fields = "".join(
-        f'<label data-preset-option="{e(item["id"])}">{h(option["label"])}'
-        f'<input name="option_{e(option["id"])}" placeholder="{e(option["placeholder"])}"></label>'
-        for item in PRESETS for option in item["options"]
-    )
-    first = PRESETS[0]
+    first = next(iter(PRESETS))
     parts.append(f"""
 <details>
   <summary>Set up a local server</summary>
@@ -221,14 +214,12 @@ def mcp_panel(session: Session) -> str:
     <label>Preset
       <select name="preset">{preset_options}</select>
     </label>
-    <ul>{descriptions}</ul>
-    <label>Server name<input name="name" value="{e(first["default_name"])}" required></label>
+    <label>Server name<input name="name" value="{e(first)}" required></label>
     <label for="mcp-executable">Local executable</label>
-    <div class="row path-row"><input id="mcp-executable" name="command" placeholder="{e(first["command_placeholder"])}" required>
+    <div class="row path-row"><input id="mcp-executable" name="command" required>
       <button type="button" class="pick-mcp-executable">Browse...</button></div>
     <p class="error mcp-picker-error" role="alert"></p>
     <label>Extra arguments (TOML array)<input name="args" value="[]" required></label>
-    {fields}
     <label>Tool timeout (seconds)<input type="number" name="timeout" value="600" min="1" max="86400" required></label>
     <p>Review the executable and arguments before connecting. Custom servers may use the network;
        local stdio transport does not restrict their behavior. Settings are saved for reuse across sessions.</p>
@@ -386,10 +377,8 @@ class Handler(BaseHTTPRequestHandler):
                         arguments = tomllib.loads("args = " + values.get("args", "[]"))["args"]
                     except (tomllib.TOMLDecodeError, KeyError) as exc:
                         raise RelayError(f"Extra arguments must be a TOML array: {exc}") from exc
-                    options = {key[7:]: value for key, value in values.items()
-                               if key.startswith("option_") and value}
                     HARNESS.connect_mcp(session, values["name"], values["command"], arguments,
-                                        timeout, values.get("preset", "custom"), options, save_for_reuse=True)
+                                        timeout, values.get("preset", "custom"), save_for_reuse=True)
                 elif parsed.path == "/mcp-reconnect":
                     HARNESS.reconnect_mcp(session, values["server"])
                 elif parsed.path == "/mcp-disconnect":
@@ -661,16 +650,10 @@ class Handler(BaseHTTPRequestHandler):
 <script>
   function updatePreset(form, resetName) {{
     const select = form.elements.preset;
-    const option = select.selectedOptions[0];
     if (resetName && form.elements.name.value === (select.dataset.previousName || "")) {{
-      form.elements.name.value = option.dataset.name;
+      form.elements.name.value = select.value;
     }}
-    select.dataset.previousName = option.dataset.name;
-    form.elements.command.placeholder = option.dataset.placeholder;
-    form.querySelectorAll("[data-preset-option]").forEach(field => {{
-      field.hidden = field.dataset.presetOption !== select.value;
-      field.querySelector("input").disabled = field.hidden;
-    }});
+    select.dataset.previousName = select.value;
   }}
   function initializePresetForms() {{
     document.querySelectorAll('form[action="/mcp-connect"]').forEach(form => updatePreset(form, false));
