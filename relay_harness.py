@@ -217,42 +217,44 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     return {
         "type": "search",
         "path": path or ".",
+        "query": query,
         "content": "\n".join(report),
     }
 
 
-def retrieve_request(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
-    kind = action.get("action")
-    if kind == "request_files":
-        paths = action.get("paths")
-        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-            return [{"type": "error", "message": "request_files requires a list of string paths."}]
-        results = []
-        for path in paths:
-            try:
-                results.append({"type": "file", "path": path, "content": read_text_file(repo, path)})
-            except (RelayError, OSError) as exc:
-                results.append({"type": "error", "message": str(exc)})
-        return results
-    if kind == "request_listing":
-        path = action.get("path", "")
-        if not isinstance(path, str):
-            return [{"type": "error", "message": "request_listing requires a string path."}]
+def retrieve_files(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+    paths = action.get("paths")
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        return [{"type": "error", "message": "request_files requires a list of string paths."}]
+    results = []
+    for path in paths:
         try:
-            return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path)}]
+            results.append({"type": "file", "path": path, "content": read_text_file(repo, path)})
         except (RelayError, OSError) as exc:
-            return [{"type": "error", "message": str(exc)}]
-    if kind == "search_files":
-        query = action.get("query")
-        path = action.get("path", "")
-        glob = action.get("glob", "")
-        if not isinstance(query, str):
-            return [{"type": "error", "message": "search_files requires a string query."}]
-        try:
-            return [search_repository(repo, query, path, glob)]
-        except (RelayError, OSError) as exc:
-            return [{"type": "error", "message": str(exc)}]
-    return []
+            results.append({"type": "error", "message": str(exc)})
+    return results
+
+
+def retrieve_listing(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+    path = action.get("path", "")
+    if not isinstance(path, str):
+        return [{"type": "error", "message": "request_listing requires a string path."}]
+    try:
+        return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path)}]
+    except (RelayError, OSError) as exc:
+        return [{"type": "error", "message": str(exc)}]
+
+
+def retrieve_search(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+    query = action.get("query")
+    path = action.get("path", "")
+    glob = action.get("glob", "")
+    if not isinstance(query, str):
+        return [{"type": "error", "message": "search_files requires a string query."}]
+    try:
+        return [search_repository(repo, query, path, glob)]
+    except (RelayError, OSError) as exc:
+        return [{"type": "error", "message": str(exc)}]
 
 
 def extract_actions(text: str) -> list[dict[str, Any]]:
@@ -377,13 +379,19 @@ class Session:
 
 
 ActionHandler = Callable[[Session, dict[str, Any], Iteration, list[dict[str, Any]]], None]
+RequestHandler = Callable[[Path, dict[str, Any]], list[dict[str, str]]]
 
 
 @dataclass(frozen=True)
 class ActionSpec:
     prompt: str
-    handler: ActionHandler
+    handler: ActionHandler | None = None
     requires_mcp: bool = False
+    request_handler: RequestHandler | None = None
+
+    def __post_init__(self) -> None:
+        if (self.handler is None) == (self.request_handler is None):
+            raise ValueError("An action must define exactly one handler.")
 
     def render_prompt(self, server: str = "name", tool: str = "tool_name") -> str:
         return self.prompt.replace("{server}", server).replace("{tool}", tool)
@@ -609,16 +617,16 @@ class Harness:
         return {
             "request_files": ActionSpec(
                 '- Request files: `{"action":"request_files","paths":["src/app.py"]}`',
-                self._handle_request_files,
+                request_handler=retrieve_files,
             ),
             "request_listing": ActionSpec(
                 '- Request directory: `{"action":"request_listing","path":"src"}`',
-                self._handle_request_listing,
+                request_handler=retrieve_listing,
             ),
             "search_files": ActionSpec(
                 '- Search files: `{"action":"search_files","query":"needle","path":"src","glob":"*.py"}` '
                 "(literal, case-insensitive; path and glob are optional)",
-                self._handle_search_files,
+                request_handler=retrieve_search,
             ),
             "replace_file": ActionSpec(
                 '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
@@ -679,10 +687,15 @@ class Harness:
                 config.status = "disconnected"
                 session.mcp_updates.append(f"MCP server {config.name} is disconnected after Relay restarted. Reconnect it manually.")
                 migrated = True
+        action_registry = self.action_registry()
         for raw, iteration in zip(data.get("iterations", [])[-5:], session.iterations[-5:]):
             if "request_results" not in raw:
                 for action in iteration.actions:
-                    results = retrieve_request(Path(session.repo), action)
+                    kind = action.get("action")
+                    spec = action_registry.get(kind) if isinstance(kind, str) else None
+                    if spec is None or spec.request_handler is None:
+                        continue
+                    results = spec.request_handler(Path(session.repo), action)
                     for result in results:
                         result["recovered"] = "true"
                     iteration.request_results.extend(results)
@@ -882,7 +895,12 @@ class Harness:
                 messages.append({"type": "error", "message": error})
                 continue
             try:
-                spec.handler(session, action, iteration, messages)
+                if spec.request_handler is not None:
+                    results = spec.request_handler(Path(session.repo), action)
+                    iteration.request_results.extend(results)
+                    messages.extend(results)
+                elif spec.handler is not None:
+                    spec.handler(session, action, iteration, messages)
             except RelayError as exc:
                 iteration.errors.append(str(exc))
                 messages.append({"type": "error", "message": str(exc)})
@@ -890,30 +908,6 @@ class Harness:
         session.prompt = self.build_prompt(session)
         self.save(session)
         return messages
-
-    def _handle_request_files(
-        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
-    ) -> None:
-        results = retrieve_request(Path(session.repo), action)
-        iteration.request_results.extend(results)
-        messages.extend(results)
-
-    def _handle_request_listing(
-        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
-    ) -> None:
-        results = retrieve_request(Path(session.repo), action)
-        iteration.request_results.extend(results)
-        messages.extend(results)
-
-    def _handle_search_files(
-        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
-    ) -> None:
-        results = retrieve_request(Path(session.repo), action)
-        for result in results:
-            if result["type"] == "search":
-                result["query"] = action["query"]
-        iteration.request_results.extend(results)
-        messages.extend(results)
 
     def _handle_replace_file(
         self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
