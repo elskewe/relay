@@ -58,6 +58,47 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual([message["type"] for message in messages], ["mcp_schema", "error"])
         self.assertEqual(len(session.iterations[-1].request_results), 1)
 
+    def test_search_files_filters_by_directory_and_glob(self) -> None:
+        source = self.root / "src"
+        source.mkdir()
+        (source / "module.py").write_text('value = "Needle"\nneedle = 3\n', encoding="utf-8")
+        (source / "notes.txt").write_text("needle\n", encoding="utf-8")
+        session = self.harness.start(str(self.root), "Find a symbol")
+
+        messages = self.harness.process_response(
+            session,
+            json.dumps({
+                "action": "search_files",
+                "query": "NEEDLE",
+                "path": "src",
+                "glob": "*.py",
+            }),
+        )
+
+        self.assertEqual(messages[0]["type"], "search")
+        self.assertIn("src/module.py:1:", messages[0]["content"])
+        self.assertIn("src/module.py:2:", messages[0]["content"])
+        self.assertNotIn("notes.txt", messages[0]["content"])
+        self.assertIn("Search results for 'NEEDLE' in src", session.prompt)
+
+    def test_search_files_caps_matches_and_rejects_repo_escape(self) -> None:
+        (self.root / "hello.txt").write_text("needle\n" * 60, encoding="utf-8")
+        session = self.harness.start(str(self.root), "Search with limits")
+        messages = self.harness.process_response(
+            session,
+            json.dumps({"action": "search_files", "query": "needle"}),
+        )
+        content = messages[0]["content"]
+        self.assertEqual(sum("hello.txt:" in line for line in content.splitlines()), 50)
+        self.assertIn("Search was truncated", content)
+
+        messages = self.harness.process_response(
+            session,
+            json.dumps({"action": "search_files", "query": "needle", "path": "../"}),
+        )
+        self.assertEqual(messages[0]["type"], "error")
+        self.assertIn("Path escapes the repository", messages[0]["message"])
+
     def test_path_validation_rejects_escape(self) -> None:
         with self.assertRaises(RelayError):
             safe_repo_path(self.root, "../outside.txt")

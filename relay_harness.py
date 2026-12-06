@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import json
 import os
 import re
@@ -15,6 +16,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from local_mcp import LocalMCP, MCPError, ServerConfig, server_config, validate_arguments
+
+SEARCH_MAX_FILES = 2000
+SEARCH_MAX_FILE_BYTES = 2_000_000
+SEARCH_MAX_TOTAL_BYTES = 20_000_000
+SEARCH_MAX_MATCHES = 50
+SEARCH_MAX_QUERY_LENGTH = 500
+SEARCH_MAX_LINE_LENGTH = 240
 
 
 class RelayError(Exception):
@@ -120,6 +128,99 @@ def directory_listing(repo: Path, value: str = "") -> str:
     return "\n".join(items) if items else "(empty)"
 
 
+def search_repository(repo: Path, query: str, path: str = "", glob: str = "") -> dict[str, str]:
+    if not query.strip():
+        raise RelayError("search_files requires a non-empty query.")
+    if len(query) > SEARCH_MAX_QUERY_LENGTH:
+        raise RelayError(f"search_files query must be {SEARCH_MAX_QUERY_LENGTH} characters or fewer.")
+    if not isinstance(path, str) or not isinstance(glob, str):
+        raise RelayError("search_files path and glob must be strings.")
+    if len(glob) > SEARCH_MAX_QUERY_LENGTH:
+        raise RelayError(f"search_files glob must be {SEARCH_MAX_QUERY_LENGTH} characters or fewer.")
+
+    base = safe_repo_path(repo, path or ".")
+    if not base.exists() or not base.is_dir():
+        raise RelayError(f"Search path is not a directory: {path or '.'}")
+    relative_base = base.relative_to(repo.resolve()).as_posix()
+    prefix = "" if relative_base == "." else relative_base + "/"
+    pattern = glob.replace("\\", "/")
+
+    files, _ = discover_repository(repo, limit=SEARCH_MAX_FILES + 1)
+    truncated = len(files) > SEARCH_MAX_FILES
+    files = files[:SEARCH_MAX_FILES]
+    query_folded = query.casefold()
+    matches: list[str] = []
+    skipped: list[str] = []
+    skipped_count = 0
+    scanned = 0
+    total_bytes = 0
+
+    for name in files:
+        normalized = name.replace("\\", "/")
+        if not normalized.startswith(prefix) or (pattern and not fnmatch.fnmatchcase(normalized, pattern)):
+            continue
+        try:
+            target = safe_repo_path(repo, name)
+            if not target.is_file():
+                continue
+            size = target.stat().st_size
+        except (OSError, RelayError) as exc:
+            skipped_count += 1
+            if len(skipped) < 10:
+                skipped.append(f"{name}: {exc}")
+            continue
+        if size > SEARCH_MAX_FILE_BYTES:
+            skipped_count += 1
+            if len(skipped) < 10:
+                skipped.append(f"{name}: file exceeds {SEARCH_MAX_FILE_BYTES} bytes")
+            continue
+        if total_bytes + size > SEARCH_MAX_TOTAL_BYTES:
+            truncated = True
+            break
+        try:
+            content = read_text_file(repo, name, max_bytes=SEARCH_MAX_FILE_BYTES)
+        except (OSError, RelayError) as exc:
+            skipped_count += 1
+            if len(skipped) < 10:
+                skipped.append(f"{name}: {exc}")
+            continue
+        scanned += 1
+        total_bytes += size
+        for line_number, line in enumerate(content.splitlines(), start=1):
+            folded_line = line.casefold()
+            match_index = folded_line.find(query_folded)
+            if match_index == -1:
+                continue
+            if len(matches) == SEARCH_MAX_MATCHES:
+                truncated = True
+                break
+            start = max(0, match_index - SEARCH_MAX_LINE_LENGTH // 3)
+            end = start + SEARCH_MAX_LINE_LENGTH
+            snippet = line[start:end]
+            if start:
+                snippet = "..." + snippet
+            if end < len(line):
+                snippet += "..."
+            matches.append(f"{normalized}:{line_number}: {snippet}")
+        if truncated and len(matches) == SEARCH_MAX_MATCHES:
+            break
+
+    report = ["Matches:"]
+    report.extend(matches or ["(no matches)"])
+    report.append(f"Scanned {scanned} file(s), {total_bytes} bytes.")
+    if truncated:
+        report.append("Search was truncated by its file, byte, or match limit.")
+    if skipped:
+        report.append(f"Skipped file(s): {'; '.join(skipped)}")
+        if skipped_count > len(skipped):
+            report.append("Additional skipped files are not shown.")
+    return {
+        "type": "search",
+        "path": path or ".",
+        "content": "\n".join(report),
+    }
+
+
 def retrieve_request(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
     kind = action.get("action")
     if kind == "request_files":
@@ -139,6 +240,16 @@ def retrieve_request(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]
             return [{"type": "error", "message": "request_listing requires a string path."}]
         try:
             return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path)}]
+        except (RelayError, OSError) as exc:
+            return [{"type": "error", "message": str(exc)}]
+    if kind == "search_files":
+        query = action.get("query")
+        path = action.get("path", "")
+        glob = action.get("glob", "")
+        if not isinstance(query, str):
+            return [{"type": "error", "message": "search_files requires a string query."}]
+        try:
+            return [search_repository(repo, query, path, glob)]
         except (RelayError, OSError) as exc:
             return [{"type": "error", "message": str(exc)}]
     return []
@@ -504,6 +615,11 @@ class Harness:
                 '- Request directory: `{"action":"request_listing","path":"src"}`',
                 self._handle_request_listing,
             ),
+            "search_files": ActionSpec(
+                '- Search files: `{"action":"search_files","query":"needle","path":"src","glob":"*.py"}` '
+                "(literal, case-insensitive; path and glob are optional)",
+                self._handle_search_files,
+            ),
             "replace_file": ActionSpec(
                 '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
                 self._handle_replace_file,
@@ -640,6 +756,12 @@ class Harness:
                     context_parts.extend(["Requested content recovered from the current repository state.", ""])
                 if result["type"] == "mcp_schema":
                     context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
+                elif result["type"] == "search":
+                    context_parts.extend([
+                        f"### Search results for {result['query']!r} in {result['path']}",
+                        fenced_text(result["content"]),
+                        "",
+                    ])
                 elif result["type"] == "error":
                     context_parts.extend([f"File or listing request failed: {result['message']}", ""])
                 else:
@@ -780,6 +902,16 @@ class Harness:
         self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
     ) -> None:
         results = retrieve_request(Path(session.repo), action)
+        iteration.request_results.extend(results)
+        messages.extend(results)
+
+    def _handle_search_files(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        results = retrieve_request(Path(session.repo), action)
+        for result in results:
+            if result["type"] == "search":
+                result["query"] = action["query"]
         iteration.request_results.extend(results)
         messages.extend(results)
 
