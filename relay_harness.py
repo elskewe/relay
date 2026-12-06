@@ -857,6 +857,8 @@ class Harness:
             ),
             "",
             "You may include an explanatory analysis outside the JSON block.",
+            "Keep the number of turns low by batching independent requests and commands "
+            "when practical; do not batch actions that depend on results not yet available.",
             "Do not claim completion unless required validation has passed.",
         ]
         for config in session.mcp_servers:
