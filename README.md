@@ -15,45 +15,41 @@ Relay is a lightweight, local-only coding-agent harness for manually using an ex
 python app.py
 ```
 
-Open `http://127.0.0.1:8765`. `RELAY_PORT` changes the port. Keep `RELAY_HOST`
-on loopback; the web UI has no login.
+Open `http://127.0.0.1:8765`.
+`RELAY_PORT` changes the port.
+Keep `RELAY_HOST` on loopback; the web UI has no login.
 
 ### Saved sessions
 
-Sessions contain file contents and command output in plain text. On Windows,
-they live in `%LOCALAPPDATA%\Relay\sessions` under your profile. On other
-systems, the directory is `$XDG_STATE_HOME/relay` (default `~/.local/state/relay`).
-Set `RELAY_STATE_DIR` to use a different private directory; on Unix it must
-belong to you and have owner-only permissions.
+Sessions contain file contents and command output in plain text.
+On Windows, they live in `%LOCALAPPDATA%\Relay\sessions` under your profile.
+On other systems, the directory is `$XDG_STATE_HOME/relay` (default `~/.local/state/relay`).
+Set `RELAY_STATE_DIR` to use a different private directory; on Unix it must belong to you and have owner-only permissions.
 
 ## Workflow
 
 1. Enter a repository path or use **Browse...** to select a folder, then enter a coding task.
 2. Use **Copy initial prompt** to send the task to the chatbot.
 3. Paste the chatbot response back into Relay.
-4. Relay handles file requests automatically but asks before including a
-   Git-ignored file in the next message.
-5. Review diffs and approve changes before they are applied. If applying a
-   batch stops with an error, check `git status` before retrying: earlier
-   changes in the batch may already be on disk.
-6. Review commands and working directories, then approve execution. Relay shows
-   commands grouped by round and summarizes the current round, including
-   whether all commands ran. Output appears when each command ends.
-7. Copy the follow-up message into the same chatbot conversation. It includes
-   only new requested files, listings, command results, and change status—not
-   the original instructions or earlier responses.
+4. Relay handles file requests automatically but asks before including a Git-ignored file in the next message.
+5. Review diffs and approve changes before they are applied.
+   If applying a batch stops with an error, check `git status` before retrying: earlier changes in the batch may already be on disk.
+6. Review commands and working directories, then approve execution.
+   Relay shows commands grouped by round and summarizes the current round, including whether all commands ran.
+   Output appears when each command ends.
+7. Copy the follow-up message into the same chatbot conversation.
+   It includes only new requested files, listings, command results, and change status—not the original instructions or earlier responses.
 
-The session page shows the next step and summaries of requested files. Expand
-the message preview if you want to inspect the full text before copying it.
+The session page shows the next step and summaries of requested files.
+Expand the message preview if you want to inspect the full text before copying it.
 Continue in the same chatbot conversation so it retains the earlier context.
 
-Relay does not commit or push on its own. Approved commands and tools run
-with your permissions and can read files that Relay's file requests would withhold.
+Relay does not commit or push on its own.
+Approved commands and tools run with your permissions and can read files that Relay's file requests would withhold.
 
-The folder picker opens on the computer running Relay and requires Python's
-`tkinter` and a graphical desktop. Manual path entry remains available.
-Commands saved before round tracking was introduced appear under **Earlier
-commands (round unknown)** rather than being assigned a guessed round.
+The folder picker opens on the computer running Relay and requires Python's `tkinter` and a graphical desktop.
+Manual path entry remains available.
+Commands saved before round tracking was introduced appear under **Earlier commands (round unknown)** rather than being assigned a guessed round.
 
 ## Response protocol
 
@@ -85,27 +81,22 @@ python app.py
 In a session, expand **Local MCP servers > Set up a local server**:
 
 1. Choose **MATLAB** or **Custom stdio server**.
-2. Enter a name and choose the trusted local server executable using **Browse...**
-   or enter its path. Extra arguments are a TOML array of strings, not a shell
-   command.
+2. Enter a name and choose the trusted local server executable using **Browse...** or enter its path.
+   Extra arguments are a TOML array of strings, not a shell command.
 3. Review the settings and click **Approve server startup and connect**.
-4. Copy the updated initial prompt or follow-up into the chatbot. It contains
-   the tool names/descriptions and explains how to request schemas.
+4. Copy the updated initial prompt or follow-up into the chatbot.
+   It contains the tool names/descriptions and explains how to request schemas.
 
-Relay saves these settings in `mcp-servers.toml` under `%APPDATA%\Relay` on
-Windows or the user configuration directory on other platforms. If
-`RELAY_STATE_DIR` is set, the settings are saved there instead. In any new
-session, click **Start** for the saved server; no paths need to be entered
-again. The repository-dependent preset arguments use the new session's
-repository. Servers do **not** start automatically. Relay keeps each stdio
-connection alive across rounds; after restarting Relay, use **Reconnect** in an
-existing session.
+Relay saves these settings in `mcp-servers.toml` under `%APPDATA%\Relay` on Windows or the user configuration directory on other platforms.
+If `RELAY_STATE_DIR` is set, the settings are saved there instead.
+In any new session, click **Start** for the saved server; no paths need to be entered again.
+The repository-dependent preset arguments use the new session's repository.
+Servers do **not** start automatically.
+Relay keeps each stdio connection alive across rounds; after restarting Relay, use **Reconnect** in an existing session.
 
-To change settings, disconnect and remove the server from the current session,
-forget its saved settings, then set it up again. Existing configurations created
-before reusable settings remain available in their original sessions but must
-be set up once more to be reusable across sessions. Built-in presets are
-defined in [mcp_presets.toml](mcp_presets.toml).
+To change settings, disconnect and remove the server from the current session, forget its saved settings, then set it up again.
+Existing configurations created before reusable settings remain available in their original sessions but must be set up once more to be reusable across sessions.
+Built-in presets are defined in [mcp_presets.toml](mcp_presets.toml).
 Server stderr and connection diagnostics go to Relay's terminal.
 
 The chatbot can request selected tool schemas without running tools:
@@ -120,21 +111,17 @@ It can then propose a call:
 {"action":"call_mcp_tool","server":"matlab","tool":"run_matlab_test_file","arguments":{"script_path":"C:\\Projects\\MyProject\\tests\\testExample.m"}}
 ```
 
-Relay validates the arguments against the tool's input schema, displays them,
-and requires **Approve tool call** before executing. Tool calls share the
-command running-state UI and round summary; their text, structured content,
-and other content blocks are preserved in the result and the next follow-up.
-Only the latest round's results are included, not the entire tool catalog on
-every turn. Binary/image content is retained as MCP data; a text-only chatbot
-may not be able to interpret those blocks.
+Relay validates the arguments against the tool's input schema, displays them, and requires **Approve tool call** before executing.
+Tool calls share the command running-state UI and round summary; their text, structured content, and other content blocks are preserved in the result and the next follow-up.
+Only the latest round's results are included, not the entire tool catalog on every turn.
+Binary/image content is retained as MCP data; a text-only chatbot may not be able to interpret those blocks.
 
 ### MATLAB setup
 
-Download the Windows executable from the official
-[MATLAB MCP Server releases](https://github.com/matlab/matlab-mcp-server/releases).
-MATLAB R2021a+ and an appropriate MATLAB license are required. Install MATLAB
-on the execution computer. If needed, specify its installation folder in
-**Extra arguments**, using a TOML literal string:
+Download the Windows executable from the official [MATLAB MCP Server releases](https://github.com/matlab/matlab-mcp-server/releases).
+MATLAB R2021a+ and an appropriate MATLAB license are required.
+Install MATLAB on the execution computer.
+If needed, specify its installation folder in **Extra arguments**, using a TOML literal string:
 
 ```toml
 ['--matlab-root=C:\Program Files\MATLAB\R2026a']
@@ -149,20 +136,17 @@ Follow the [MathWorks licensing and usage requirements](https://github.com/matla
 
 - Starting an MCP server executes its program. Trust and inspect it first.
 - Every tool call requires approval, even when a tool claims to be read-only.
-- Arbitrary MATLAB code and other tools can modify files, execute commands,
-  or use the network **outside the repository**. MCP roots and the initial
-  working folder are context, not a sandbox.
-- Relay cannot preview or roll back tool side effects. Existing rollback
-  covers only the harness's approved file changes.
-- A successful MCP response means only that the tool did not report an error;
-  the chatbot must interpret test results before declaring validation complete.
-- Timeouts or broken connections may leave unknown side effects; Relay never
-  automatically retries a call. Check MATLAB/server state before retrying.
-- Only local stdio transport and tools are supported. Remote HTTP servers,
-  resources, prompts, and server-requested LLM sampling are not implemented.
+- Arbitrary MATLAB code and other tools can modify files, execute commands, or use the network **outside the repository**.
+  MCP roots and the initial working folder are context, not a sandbox.
+- Relay cannot preview or roll back tool side effects.
+  Existing rollback covers only the harness's approved file changes.
+- A successful MCP response means only that the tool did not report an error; the chatbot must interpret test results before declaring validation complete.
+- Timeouts or broken connections may leave unknown side effects; Relay never automatically retries a call.
+  Check MATLAB/server state before retrying.
+- Only local stdio transport and tools are supported.
+  Remote HTTP servers, resources, prompts, and server-requested LLM sampling are not implemented.
 - External JSON schema references are rejected rather than fetched.
-- Browser requests from other origins are rejected, including server startup
-  and tool approval requests.
+- Browser requests from other origins are rejected, including server startup and tool approval requests.
 
 ## Tests
 
@@ -170,7 +154,6 @@ Follow the [MathWorks licensing and usage requirements](https://github.com/matla
 python -m unittest discover -s tests -v
 ```
 
-MCP integration tests use a local fixture server, not MATLAB. They run when
-the optional dependencies are installed; otherwise they are explicitly skipped.
-The browser test is optional; to enable it, install `requirements-test.txt`
-and run `python -m playwright install chromium`.
+MCP integration tests use a local fixture server, not MATLAB.
+They run when the optional dependencies are installed; otherwise they are explicitly skipped.
+The browser test is optional; to enable it, install `requirements-test.txt` and run `python -m playwright install chromium`.
