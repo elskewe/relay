@@ -102,6 +102,7 @@ class SessionPageTests(unittest.TestCase):
         page = self.page_for(session)
         self.assertIn("Review and approve the pending changes and commands", page)
         self.assertIn("Approve and apply all changes", page)
+        self.assertIn('name="reviewed" value="change"', page)
 
     def test_completion_without_follow_up_has_no_copy_button(self) -> None:
         session = Session(

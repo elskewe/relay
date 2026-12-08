@@ -23,7 +23,9 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 2. Use **Copy initial prompt** to send the task to the chatbot.
 3. Paste the chatbot response back into Relay.
 4. Relay executes file/directory requests and queues changes or commands.
-5. Review diffs and approve changes before they are applied.
+5. Review diffs and approve changes before they are applied. If applying a
+   batch stops with an error, check `git status` before retrying: earlier
+   changes in the batch may already be on disk.
 6. Review commands and working directories, then approve execution. Relay shows
    commands grouped by round and summarizes the current round, including
    whether all commands ran. Output appears when each command ends.

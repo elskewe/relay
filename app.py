@@ -349,10 +349,14 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.load(sid)
                 HARNESS.process_response(session, values.get("response", ""))
                 self.send_redirect("/session?id=" + sid)
-            elif parsed.path == "/apply":
+            elif parsed.path in ("/apply", "/discard"):
                 sid = values["session"]
                 session = HARNESS.load(sid)
-                HARNESS.apply_pending_changes(session)
+                reviewed = values.get("reviewed", "").split()
+                if parsed.path == "/apply":
+                    HARNESS.apply_pending_changes(session, reviewed)
+                else:
+                    HARNESS.discard_changes(session, reviewed)
                 self.send_redirect("/session?id=" + sid)
             elif parsed.path == "/rollback":
                 sid = values["session"]
@@ -503,16 +507,19 @@ class Handler(BaseHTTPRequestHandler):
             message_html = f'<div class="card"><h2>Latest response</h2><ul>{message_html}</ul></div>'
 
         changes_html = ""
-        if session.pending_changes:
+        changes = list(session.pending_changes)
+        if changes:
             changes_html = '<div class="card"><h2>Pending changes</h2>'
-            for change in session.pending_changes:
-                changes_html += f'<h3>{h(change.path)}</h3><pre>{h(change.preview or "(no preview)")}</pre>'
+            for change in changes:
+                changes_html += f'<h3>{h(change.type)}: {h(change.path)}</h3><pre>{h(change.preview or "(no text difference)")}</pre>'
             changes_html += """
               <form method="post" action="/apply" class="row">
                 <input type="hidden" name="session" value="%s">
+                <input type="hidden" name="reviewed" value="%s">
                 <input class="primary" type="submit" value="Approve and apply all changes">
+                <button type="submit" formaction="/discard">Discard these proposals</button>
               </form>
-            """ % e(sid)
+            """ % (e(sid), e(" ".join(change.id for change in changes)))
             changes_html += "</div>"
 
         commands_html = ""

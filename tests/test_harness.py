@@ -197,7 +197,7 @@ class HarnessTests(unittest.TestCase):
             session, '{"action":"replace_file","path":"hello.txt","content":"new"}'
         )
         self.assertIn("awaiting approval", session.prompt)
-        self.harness.apply_pending_changes(session)
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
         self.assertIn("Approved changes applied: hello.txt", session.prompt)
         self.assertNotIn("awaiting approval", session.prompt)
         self.harness.rollback(session)
@@ -299,7 +299,7 @@ class HarnessTests(unittest.TestCase):
             '```json\n{"action":"replace_file","path":"hello.txt","content":"goodbye\\n"}\n```',
         )
         self.assertEqual(messages[0]["type"], "change")
-        self.harness.apply_pending_changes(session)
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "goodbye\n")
         self.harness.rollback(session)
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
@@ -317,8 +317,46 @@ class HarnessTests(unittest.TestCase):
             session,
             '```json\n{"action":"apply_diff","path":"hello.txt","diff":"' + diff.replace("\n", "\\n") + '"}\n```',
         )
-        self.harness.apply_pending_changes(session)
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "patched\n")
+
+    def test_stale_batch_or_file_does_not_apply_any_changes(self) -> None:
+        session = self.harness.start(str(self.root), "Edit two files")
+        for path in ("other.txt", "hello.txt"):
+            self.harness.process_response(session, json.dumps({"action": "replace_file", "path": path, "content": "new"}))
+        ids = [change.id for change in session.pending_changes]
+        with self.assertRaisesRegex(RelayError, "Reload"):
+            self.harness.apply_pending_changes(session, ids[:1])
+        (self.root / "hello.txt").write_text("edited in IDE")
+        with self.assertRaisesRegex(RelayError, "Outdated"):
+            self.harness.apply_pending_changes(session, ids)
+        self.assertFalse((self.root / "other.txt").exists())
+        self.assertEqual((self.root / "hello.txt").read_text(), "edited in IDE")
+        self.harness.discard_changes(session, ids)
+        self.assertFalse(Harness(self.harness.state_dir).load(session.id).pending_changes)
+
+    def test_diff_cannot_propose_additional_or_different_targets(self) -> None:
+        session = self.harness.start(str(self.root), "Edit one file")
+        hello = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+updated\n"
+        other = "--- /dev/null\n+++ b/other.txt\n@@ -0,0 +1 @@\n+new\n"
+        for diff in (other, hello + other):
+            messages = self.harness.process_response(session, json.dumps(
+                {"action": "apply_diff", "path": "hello.txt", "diff": diff}))
+            self.assertEqual(messages[0]["type"], "error")
+        self.assertFalse(session.pending_changes)
+        self.assertFalse((self.root / "other.txt").exists())
+
+    def test_later_write_failure_preserves_completed_change_on_restart(self) -> None:
+        session = self.harness.start(str(self.root), "Edit two files")
+        for path in ("hello.txt", "sub/file"):
+            self.harness.process_response(session, json.dumps({"action": "replace_file", "path": path, "content": "new"}))
+        (self.root / "sub").write_text("not a directory")
+        with self.assertRaises(OSError):
+            self.harness.apply_pending_changes(session, [change.id for change in session.pending_changes])
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.modified_files, ["hello.txt"])
+        self.assertEqual([change.path for change in reloaded.pending_changes], ["sub/file"])
+        self.assertEqual(bytes.fromhex(reloaded.snapshots["hello.txt"]["bytes"]).splitlines(), [b"hello"])
 
 
 if __name__ == "__main__":

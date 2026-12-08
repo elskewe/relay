@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import time
 import tomllib
@@ -306,25 +308,47 @@ def decode_action_payload(payload: str) -> list[dict[str, Any]]:
     return []
 
 
-def unified_diff(repo: Path, path: str, before: str, after: str) -> str:
+def unified_diff(path: str, before: str, after: str) -> str:
     fromfile = f"a/{path}"
     tofile = f"b/{path}"
-    return "".join(difflib.unified_diff(
+    lines = difflib.unified_diff(
         before.splitlines(keepends=True),
         after.splitlines(keepends=True),
         fromfile=fromfile,
         tofile=tofile,
-    ))
+    )
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
-def diff_for_change(repo: Path, path: str, change_type: str, content: str, diff_text: str) -> str:
-    target = safe_repo_path(repo, path)
-    if change_type == "replace":
-        before = target.read_text(encoding="utf-8") if target.exists() else ""
-        return unified_diff(repo, path.replace("\\", "/"), before, content)
-    if change_type == "unified_diff":
-        return diff_text
-    raise RelayError("Change type must be 'replace' or 'unified_diff'.")
+def file_version(data: bytes | None) -> str:
+    return "absent" if data is None else hashlib.sha256(data).hexdigest()
+
+
+def patched_content(path: str, before: bytes | None, diff: str) -> bytes | None:
+    # Git interprets the patch only in a scratch directory, never in the user's worktree.
+    with tempfile.TemporaryDirectory() as scratch:
+        target = Path(scratch) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if before is not None:
+            target.write_bytes(before)
+        def git_apply(*options: str) -> bytes:
+            result = subprocess.run(
+                ["git", "-C", scratch, "apply", "--no-index", "--recount", *options, "-"],
+                input=diff.encode("utf-8"), capture_output=True,
+            )
+            if result.returncode:
+                raise RelayError("Invalid unified diff: " + result.stderr.decode("utf-8", "replace").strip())
+            return result.stdout
+
+        stats = git_apply("--numstat", "-z")
+        if not re.fullmatch(rb"\d+\t\d+\t" + re.escape(path.encode()) + rb"\x00", stats):
+            raise RelayError("A diff must change exactly its declared file. Split multi-file diffs.")
+        if re.search(r"^(?:old mode |new mode |(?:new file|deleted file) mode (?!100644)|rename |copy )", diff, re.M):
+            raise RelayError("Only regular text file changes are supported, not mode changes, renames or copies.")
+        git_apply()
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise RelayError("A diff must produce a regular text file or delete it.")
+        return target.read_bytes() if target.exists() else None
 
 
 @dataclass
@@ -335,6 +359,7 @@ class Change:
     content: str = ""
     diff: str = ""
     preview: str = ""
+    base_version: str | None = None
 
 
 @dataclass
@@ -750,7 +775,13 @@ class Harness:
             "mcp_servers": [vars(item) for item in session.mcp_servers],
             "mcp_updates": session.mcp_updates,
         }
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = path.with_suffix(f".{uuid.uuid4()}.tmp")
+        try:
+            with temporary.open("x", encoding="utf-8") as output:
+                json.dump(data, output, ensure_ascii=False, indent=2)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def start(self, repo_value: str, task: str) -> Session:
         repo = validate_repo(repo_value)
@@ -786,7 +817,9 @@ class Harness:
             for error in iteration.errors:
                 context_parts.extend([f"Action could not be processed: {error}", ""])
             for event in iteration.events:
-                if event["type"] in ("applied", "rollback", "current_files"):
+                if event["type"] == "discarded":
+                    context_parts.extend(["The user discarded the pending change proposals.", ""])
+                elif event["type"] in ("applied", "rollback", "current_files"):
                     label = {
                         "applied": "Approved changes applied",
                         "rollback": "Changes rolled back",
@@ -920,16 +953,7 @@ class Harness:
             raise RelayError("Change action requires a string path.")
         if not isinstance(content, str):
             raise RelayError("replace_file requires string content.")
-        preview = diff_for_change(Path(session.repo), path, "replace", content, "")
-        change = Change(
-            id=str(uuid.uuid4()),
-            path=path,
-            type="replace",
-            content=content,
-            preview=preview,
-        )
-        session.pending_changes.append(change)
-        messages.append({"type": "change", "change": vars(change)})
+        self.queue_change(session, path, messages, content=content)
 
     def _handle_apply_diff(
         self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
@@ -940,14 +964,27 @@ class Harness:
             raise RelayError("Change action requires a string path.")
         if not isinstance(diff_text, str):
             raise RelayError("apply_diff requires string diff.")
-        preview = diff_for_change(Path(session.repo), path, "unified_diff", "", diff_text)
-        change = Change(
-            id=str(uuid.uuid4()),
-            path=path,
-            type="unified_diff",
-            diff=diff_text,
-            preview=preview,
-        )
+        self.queue_change(session, path, messages, diff=diff_text)
+
+    def queue_change(self, session: Session, path: str, messages: list[dict[str, Any]],
+                     *, content: str = "", diff: str | None = None) -> None:
+        repo = Path(session.repo)
+        target = safe_repo_path(repo, path)
+        path = target.relative_to(repo).as_posix()
+        if any(Path(item.path) == Path(path) for item in session.pending_changes):
+            raise RelayError(f"Already awaiting approval: {path}. Apply or discard the current proposal first.")
+        if target.exists() and not target.is_file():
+            raise RelayError(f"Not a regular file: {path}")
+        try:
+            before = target.read_bytes() if target.exists() else None
+            old_text = before.decode("utf-8") if before is not None else ""
+            after = content.encode("utf-8") if diff is None else patched_content(path, before, diff)
+            new_text = after.decode("utf-8") if after is not None else ""
+        except (UnicodeError, OSError) as exc:
+            raise RelayError(f"Could not prepare UTF-8 file {path}: {exc}") from exc
+        change = Change(id=str(uuid.uuid4()), path=path, type="delete" if after is None else "replace",
+                        content=new_text, preview=unified_diff(path, old_text, new_text),
+                        base_version=file_version(before))
         session.pending_changes.append(change)
         messages.append({"type": "change", "change": vars(change)})
 
@@ -1016,68 +1053,66 @@ class Harness:
     ) -> None:
         messages.append({"type": "complete", "summary": action.get("summary", "")})
 
-    def apply_pending_changes(self, session: Session) -> list[str]:
+    def check_reviewed_changes(self, session: Session, reviewed: list[str]) -> None:
+        if not reviewed or reviewed != [change.id for change in session.pending_changes]:
+            raise RelayError("The pending changes have changed. Reload the page and review them again.")
+        if any(command.status == "running" for command in session.pending_commands):
+            raise RelayError("Wait for the running command to finish.")
+
+    def discard_changes(self, session: Session, reviewed: list[str]) -> None:
+        with self.lock:
+            self.check_reviewed_changes(session, reviewed)
+            session.pending_changes.clear()
+            if session.iterations:
+                session.iterations[-1].events.append({"type": "discarded", "paths": []})
+            session.prompt = self.build_prompt(session)
+            self.save(session)
+
+    def apply_pending_changes(self, session: Session, reviewed: list[str]) -> list[str]:
         repo = Path(session.repo)
-        applied: list[str] = []
-        for change in list(session.pending_changes):
-            target = safe_repo_path(repo, change.path)
-            if target.exists():
-                old = target.read_bytes()
-            else:
-                old = None
-            if change.path not in session.snapshots:
-                session.snapshots[change.path] = {
-                    "exists": old is not None,
-                    "bytes": old.hex() if old is not None else None,
-                }
+        with self.lock:
+            self.check_reviewed_changes(session, reviewed)
 
-            if change.type == "replace":
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(change.content, encoding="utf-8", newline="")
-            else:
-                diff_bytes = change.diff.encode("utf-8")
-                self.validate_unified_diff(repo, change.diff)
-                result = subprocess.run(
-                    ["git", "-C", str(repo), "apply", "--check", "--recount", "-"],
-                    input=diff_bytes,
-                    capture_output=True,
-                )
-                if result.returncode != 0:
-                    raise RelayError("Unified diff failed validation: " + result.stderr.decode("utf-8", "replace").strip())
-                result = subprocess.run(
-                    ["git", "-C", str(repo), "apply", "--recount", "-"],
-                    input=diff_bytes,
-                    capture_output=True,
-                )
-                if result.returncode != 0:
-                    raise RelayError("Could not apply unified diff: " + result.stderr.decode("utf-8", "replace").strip())
+            def checked_file(change: Change) -> tuple[Path, bytes | None]:
+                target = safe_repo_path(repo, change.path)
+                if target != repo / change.path or (target.exists() and not target.is_file()):
+                    raise RelayError(f"Target changed: {change.path}. Discard and request a new proposal.")
+                old = target.read_bytes() if target.exists() else None
+                if change.base_version != file_version(old) or change.type not in ("replace", "delete"):
+                    raise RelayError(f"Outdated preview for {change.path}. Discard and request a new proposal.")
+                return target, old
 
-            if change.path not in session.modified_files:
-                session.modified_files.append(change.path)
-            applied.append(change.path)
-            session.pending_changes.remove(change)
-        if applied and session.iterations:
-            session.iterations[-1].events.append({"type": "applied", "paths": applied})
-        session.prompt = self.build_prompt(session)
-        self.save(session)
-        return applied
-
-    def validate_unified_diff(self, repo: Path, diff_text: str) -> None:
-        paths: list[str] = []
-        for line in diff_text.splitlines():
-            if line.startswith("+++ ") or line.startswith("--- "):
-                value = line[4:].split("\t", 1)[0].strip()
-                if value == "/dev/null":
-                    continue
-                if value.startswith(("a/", "b/")):
-                    value = value[2:]
-                if value.startswith(("/", "\\")):
-                    raise RelayError(f"Unified diff contains an absolute path: {value}")
-                paths.append(value)
-        for value in paths:
-            safe_repo_path(repo, value)
+            for change in session.pending_changes:
+                checked_file(change)
+            applied = []
+            for change in list(session.pending_changes):
+                target, old = checked_file(change)
+                if change.path not in session.snapshots:
+                    session.snapshots[change.path] = {"exists": old is not None,
+                                                      "bytes": old.hex() if old is not None else None}
+                self.save(session)
+                if change.type == "delete":
+                    target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(change.content, encoding="utf-8", newline="")
+                if change.path not in session.modified_files:
+                    session.modified_files.append(change.path)
+                applied.append(change.path)
+                session.pending_changes.remove(change)
+                if session.iterations:
+                    session.iterations[-1].events.append({"type": "applied", "paths": [change.path]})
+                session.prompt = self.build_prompt(session)
+                self.save(session)
+            return applied
 
     def rollback(self, session: Session) -> list[str]:
+        with self.lock:
+            if any(command.status == "running" for command in session.pending_commands):
+                raise RelayError("Wait for the running command to finish.")
+            return self._rollback(session)
+
+    def _rollback(self, session: Session) -> list[str]:
         repo = Path(session.repo)
         restored: list[str] = []
         for path, snapshot in list(session.snapshots.items()):
