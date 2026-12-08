@@ -463,7 +463,11 @@ class SavedMCPServer:
 class Harness:
     def __init__(self, state_dir: Path, mcp_settings_dir: Path | None = None):
         self.state_dir = state_dir
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            info = self.state_dir.lstat()
+            if self.state_dir.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RelayError(f"Session storage must be a private directory you own (mode 0700): {state_dir}")
         self.mcp_settings_dir = mcp_settings_dir or state_dir
         self.sessions: dict[str, Session] = {}
         self.lock = threading.RLock()
@@ -665,7 +669,16 @@ class Harness:
         return tool
 
     def session_path(self, session_id: str) -> Path:
-        return self.state_dir / f"{session_id}.json"
+        try:
+            valid = str(uuid.UUID(session_id)) == session_id
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RelayError("Invalid session ID.")
+        path = self.state_dir / f"{session_id}.json"
+        if path.is_symlink():
+            raise RelayError("Session files must not be symbolic links.")
+        return path
 
     def action_registry(self) -> dict[str, ActionSpec]:
         return {
@@ -720,7 +733,12 @@ class Harness:
         path = self.session_path(session_id)
         if not path.exists():
             raise RelayError("Session not found.")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise RelayError(f"Could not read session {session_id}: {exc}") from exc
+        if not isinstance(data, dict) or data.get("id") != session_id:
+            raise RelayError("Stored session ID does not match the requested session.")
         session = Session(
             id=data["id"],
             repo=data["repo"],
@@ -788,7 +806,6 @@ class Harness:
             self._save(session)
 
     def _save(self, session: Session) -> None:
-        self.sessions[session.id] = session
         path = self.session_path(session.id)
         data = {
             "id": session.id,
@@ -806,9 +823,11 @@ class Harness:
         }
         temporary = path.with_suffix(f".{uuid.uuid4()}.tmp")
         try:
-            with temporary.open("x", encoding="utf-8") as output:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
                 json.dump(data, output, ensure_ascii=False, indent=2)
             os.replace(temporary, path)
+            self.sessions[session.id] = session
         finally:
             temporary.unlink(missing_ok=True)
 

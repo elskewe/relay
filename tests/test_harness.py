@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -182,6 +183,29 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("hello\n", recovered.prompt)
         self.assertIn("current repository state", recovered.prompt)
         self.assertIn("request_results", json.loads(state_path.read_text(encoding="utf-8"))["iterations"][0])
+
+    def test_only_matching_session_files_are_loaded(self) -> None:
+        session = self.harness.start(str(self.root), "Keep state private")
+        restarted = Harness(self.harness.state_dir)
+        with self.assertRaisesRegex(RelayError, "Invalid session ID"):
+            restarted.load("../other")
+        path = self.harness.session_path(session.id)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["id"] = "../other"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(RelayError, "does not match"):
+            restarted.load(session.id)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions only")
+    def test_session_storage_rejects_shared_directories(self) -> None:
+        session = self.harness.start(str(self.root), "Keep state private")
+        self.assertEqual(self.harness.state_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.harness.session_path(session.id).stat().st_mode & 0o777, 0o600)
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        with self.assertRaisesRegex(RelayError, "private directory"):
+            Harness(shared)
 
     def test_follow_up_only_contains_new_results(self) -> None:
         session = self.harness.start(str(self.root), "A distinctive task")

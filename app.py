@@ -4,7 +4,6 @@ import html
 import json
 import os
 import sys
-import tempfile
 import time
 import tomllib
 import urllib.parse
@@ -19,7 +18,18 @@ from relay_harness import CommandProposal, Harness, RelayError, Session
 
 
 DEFAULT_REPO = str(Path.cwd())
-STATE_DIR = Path(os.environ.get("RELAY_STATE_DIR", Path(tempfile.gettempdir()) / "relay-harness"))
+
+
+def session_directory() -> Path:
+    if "RELAY_STATE_DIR" in os.environ:
+        return Path(os.environ["RELAY_STATE_DIR"]).expanduser()
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Relay" / "sessions"
+    xdg_state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    return (xdg_state if xdg_state.is_absolute() else Path.home() / ".local" / "state") / "relay"
+
+
+STATE_DIR = session_directory()
 if "RELAY_STATE_DIR" in os.environ:
     MCP_SETTINGS_DIR = STATE_DIR
 elif os.name == "nt":

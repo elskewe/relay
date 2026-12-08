@@ -15,7 +15,16 @@ Relay is a lightweight, local-only coding-agent harness for manually using an ex
 python app.py
 ```
 
-Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_DIR` to change environment settings.
+Open `http://127.0.0.1:8765`. `RELAY_PORT` changes the port. Keep `RELAY_HOST`
+on loopback; the web UI has no login.
+
+### Saved sessions
+
+Sessions contain file contents and command output in plain text. On Windows,
+they live in `%LOCALAPPDATA%\Relay\sessions` under your profile. On other
+systems, the directory is `$XDG_STATE_HOME/relay` (default `~/.local/state/relay`).
+Set `RELAY_STATE_DIR` to use a different private directory; on Unix it must
+belong to you and have owner-only permissions.
 
 ## Workflow
 

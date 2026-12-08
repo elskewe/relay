@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 import json
+import os
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -95,6 +96,27 @@ class SessionPageTests(unittest.TestCase):
         assert elements.prompt_details is not None
         self.assertNotIn("open", elements.prompt_details)
         self.assertEqual(page.count("unique file contents"), 1)
+
+    def test_new_sessions_use_profile_storage_not_legacy_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            legacy = root / "temp" / "relay-harness"
+            legacy.mkdir(parents=True)
+            (legacy / "old.json").write_text("leave intact")
+            profile = root / "state"
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(profile), "XDG_STATE_HOME": str(profile),
+                                         "TEMP": str(legacy.parent), "TMPDIR": str(legacy.parent)}):
+                os.environ.pop("RELAY_STATE_DIR", None)
+                harness = Harness(app.session_directory())
+                repo = root / "repo"
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                session = harness.start(str(repo), "Persist session")
+                directory = profile / "Relay" / "sessions" if os.name == "nt" else profile / "relay"
+                self.assertEqual(Harness(directory).load(session.id).task, "Persist session")
+                self.assertEqual((legacy / "old.json").read_text(), "leave intact")
+                self.assertFalse((directory / "old.json").exists())
+                os.environ["RELAY_STATE_DIR"] = str(root / "custom")
+                self.assertEqual(app.session_directory(), root / "custom")
 
     def test_pending_changes_are_prioritized(self) -> None:
         session = Session(
