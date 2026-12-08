@@ -147,21 +147,11 @@ These settings cannot be overridden through the extra arguments field.
 MATLAB starts lazily on the first tool call by default.
 Follow the [MathWorks licensing and usage requirements](https://github.com/matlab/matlab-mcp-server#licensing-and-usage): the server must not be shared by multiple users.
 
-### Safety and limitations
+### MCP behavior and limitations
 
-- Starting an MCP server executes its program. Trust and inspect it first.
-- Every tool call requires approval, even when a tool claims to be read-only.
-- Arbitrary MATLAB code and other tools can modify files, execute commands, or use the network **outside the repository**.
-  MCP roots and the initial working folder are context, not a sandbox.
-- Relay cannot preview or roll back tool side effects.
-  Existing rollback covers only the harness's approved file changes.
-- A successful MCP response means only that the tool did not report an error; the chatbot must interpret test results before declaring validation complete.
-- Timeouts or broken connections may leave unknown side effects; Relay never automatically retries a call.
-  Check MATLAB/server state before retrying.
-- Only local stdio transport and tools are supported.
-  Remote HTTP servers, resources, prompts, and server-requested LLM sampling are not implemented.
-- External JSON schema references are rejected rather than fetched.
-- Browser requests from other origins are rejected, including server startup and tool approval requests.
+MCP servers run with your permissions. Approval is required for every tool call, but it does not sandbox the server: tools can affect files, run commands, or use the network outside the repository. Relay cannot preview or roll back those effects. A timeout may leave the result unknown; Relay does not retry automatically.
+
+Only local stdio transport and tools are supported. Remote HTTP servers, resources, prompts, server-requested LLM sampling, and external JSON schema references are not implemented. Browser requests from other origins are rejected, including server startup and tool approval requests.
 
 ## Tests
 
