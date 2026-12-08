@@ -127,13 +127,10 @@ on the execution computer. If needed, specify its installation folder in
 ['--matlab-root=C:\Program Files\MATLAB\R2026a']
 ```
 
-The MATLAB preset appends `--disable-telemetry=true`,
-`--matlab-session-mode=new`, and `--initial-working-folder=<repository>`.
+The MATLAB preset appends `--disable-telemetry=true`, and `--initial-working-folder=<repository>`.
 These settings cannot be overridden through the extra arguments field.
-It starts a separate MATLAB session instead of attaching to someone else's
-running session. MATLAB starts lazily on the first tool call by default.
-Follow the [MathWorks licensing and usage requirements](https://github.com/matlab/matlab-mcp-server#licensing-and-usage):
-the server must not be shared by multiple users.
+MATLAB starts lazily on the first tool call by default.
+Follow the [MathWorks licensing and usage requirements](https://github.com/matlab/matlab-mcp-server#licensing-and-usage): the server must not be shared by multiple users.
 
 ### Safety and limitations
 
