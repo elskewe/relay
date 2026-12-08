@@ -51,6 +51,13 @@ The folder picker opens on the computer running Relay and requires Python's `tki
 Manual path entry remains available.
 Commands saved before round tracking was introduced appear under **Earlier commands (round unknown)** rather than being assigned a guessed round.
 
+### Review commits
+
+Enter base and target commit IDs under **Review commits**.
+File requests use the target commit; approved commands run in the current checkout, which may differ.
+MCP tools may also access other locations.
+Diffs over 2 MB are rejected; binary changes and submodule contents cannot be reviewed as text.
+
 ## Response protocol
 
 Return actions in a fenced JSON block as one object or an array of objects:

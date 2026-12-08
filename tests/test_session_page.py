@@ -97,6 +97,62 @@ class SessionPageTests(unittest.TestCase):
         self.assertNotIn("open", elements.prompt_details)
         self.assertEqual(page.count("unique file contents"), 1)
 
+    def test_review_session_displays_findings_and_mcp(self) -> None:
+        session = Session(
+            id="test", repo="repo", review_base="abc123", review_target="def456",
+            iterations=[Iteration(number=1, response="Finding: <problem>",
+                                  actions=[{"action": "complete", "summary": "Done"}])],
+        )
+        page = self.page_for(session)
+        self.assertIn("Finding: &lt;problem&gt;", page)
+        self.assertIn("abc123", page)
+        self.assertIn("def456", page)
+        self.assertIn("Local MCP servers", page)
+        self.assertIn("could not determine checkout state", page)
+        self.assertIn("Approved commands use the current checkout", page)
+
+    def test_start_review_form_creates_working_session(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp, "repo")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "file.txt").write_text("first\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "first"], check=True)
+            base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            (repo / "file.txt").write_text("second\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "second"], check=True)
+            target = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+            harness = Harness(Path(temp, "state"))
+            start_url = self.url.replace("/session?id=test", "/start-review")
+            body = urllib.parse.urlencode({"repo": str(repo), "base": base, "target": target}).encode()
+            with patch.object(app, "HARNESS", harness):
+                with urllib.request.urlopen(start_url, body) as response:
+                    page = response.read().decode()
+                self.assertIn("Includes the commit diff", page)
+                self.assertIn("+second", page)
+                session = next(iter(harness.sessions.values()))
+                self.assertIn("Checkout HEAD matches the target", page)
+                with patch("relay_harness.LocalMCP") as client:
+                    client.return_value.tools.return_value = []
+                    connect_body = urllib.parse.urlencode({
+                        "session": session.id, "name": "test", "command": "server.exe",
+                        "args": "[]", "preset": "custom",
+                    }).encode()
+                    with urllib.request.urlopen(self.url.replace("/session?id=test", "/mcp-connect"), connect_body) as response:
+                        connected_page = response.read().decode()
+                    self.assertIn("test: connected", connected_page)
+                    harness.close()
+                action = json.dumps({"action": "complete", "summary": "Review complete"})
+                body = urllib.parse.urlencode({"session": session.id, "response": "A finding\n```json\n" + action + "\n```"}).encode()
+                with urllib.request.urlopen(self.url.replace("/session?id=test", "/response"), body) as response:
+                    page = response.read().decode()
+                self.assertIn("A finding", page)
+                self.assertEqual(Harness(harness.state_dir).load(session.id).review_target, target)
+
     def test_new_sessions_use_profile_storage_not_legacy_temp(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

@@ -33,6 +33,128 @@ class HarnessTests(unittest.TestCase):
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
 
+    def test_commit_review_uses_persisted_target_snapshot_and_rejects_mutations(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        base = git("rev-parse", "HEAD")
+        (self.root / "hello.txt").write_text("target content\n", encoding="utf-8")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "new.txt").write_text("target file\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "target")
+        target = git("rev-parse", "HEAD")
+        (self.root / "hello.txt").write_text("worktree content\n", encoding="utf-8")
+        (self.root / "src" / "new.txt").unlink()
+        session = self.harness.start_review(str(self.root), base[:8], target[:8])
+        self.assertIn("-hello", session.prompt)
+        self.assertIn("+target content", session.prompt)
+        self.assertNotIn("worktree content", session.prompt)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.review_target, target)
+        self.assertEqual(reloaded.prompt, session.prompt)
+        results = self.harness.process_response(reloaded, json.dumps([
+            {"action": "request_files", "paths": ["hello.txt", "src/new.txt", "../outside", "missing"]},
+            {"action": "request_listing", "path": "src"},
+            {"action": "replace_file", "path": "hello.txt", "content": "changed"},
+        ]))
+        self.assertEqual([item["type"] for item in results],
+                         ["file", "file", "error", "error", "listing", "error"])
+        self.assertEqual(results[0]["content"], "target content\n")
+        self.assertEqual(results[1]["content"], "target file\n")
+        self.assertEqual(results[4]["content"], "new.txt")
+        self.assertFalse(reloaded.pending_changes)
+        self.assertFalse(reloaded.pending_commands)
+        self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "worktree content\n")
+        self.assertIn("target file", Harness(self.harness.state_dir).load(session.id).prompt)
+
+    def test_review_approved_command_uses_checkout_and_reports_state(self) -> None:
+        target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        session = self.harness.start_review(str(self.root), target, target)
+        (self.root / "hello.txt").write_text("newer commit\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "newer"], check=True)
+        (self.root / "hello.txt").write_text("working copy\n", encoding="utf-8")
+        command = [sys.executable, "-c", "from pathlib import Path; print(Path('hello.txt').read_text())"]
+        self.harness.process_response(session, json.dumps({"action": "run_command", "command": command, "cwd": "."}))
+        proposal = session.pending_commands[0]
+        self.assertEqual(proposal.status, "pending")
+        result = self.harness.execute_command(session, proposal.id)
+        self.assertIn("working copy", result["stdout"])
+        self.assertIn("changes are present", result["review_checkout"])
+        self.assertIn("differs from target", result["review_checkout"])
+        self.assertIn(result["review_checkout"], session.prompt)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.pending_commands[0].result["review_checkout"], result["review_checkout"])
+
+    def test_existing_review_sessions_receive_updated_instructions(self) -> None:
+        target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        session = self.harness.start_review(str(self.root), target, target)
+        session.prompt = "old instructions"
+        self.harness.save(session)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertIn("run_command", reloaded.prompt)
+        self.harness.process_response(reloaded, '{"action":"request_files","paths":["hello.txt"]}')
+        self.assertIn("Review update:", reloaded.prompt)
+        self.assertIn('"action":"run_command"', reloaded.prompt)
+
+    def test_review_mcp_discovery_and_approved_call(self) -> None:
+        target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        session = self.harness.start_review(str(self.root), target, target)
+        tool = {"name": "inspect", "description": "Inspect checkout",
+                "inputSchema": {"type": "object"}}
+        with patch("relay_harness.LocalMCP") as client, patch("relay_harness.validate_arguments") as validate:
+            client.return_value.tools.return_value = [tool]
+            client.return_value.call.return_value = {"content": [{"type": "text", "text": "observed"}]}
+            self.harness.connect_mcp(session, "test", sys.executable, [])
+            self.assertIn("inspect", session.prompt)
+            self.assertIn("call_mcp_tool", session.prompt)
+            self.harness.process_response(session, json.dumps({
+                "action": "request_mcp_tools", "server": "test", "tools": ["inspect"],
+            }))
+            self.assertIn("inputSchema", session.prompt)
+            self.harness.process_response(session, json.dumps({
+                "action": "call_mcp_tool", "server": "test", "tool": "inspect", "arguments": {},
+            }))
+            proposal = session.pending_commands[0]
+            self.assertEqual(proposal.status, "pending")
+            client.return_value.call.assert_not_called()
+            result = self.harness.execute_command(session, proposal.id)
+            validate.assert_called()
+            client.return_value.call.assert_called_once_with("inspect", {})
+            self.assertIn("review_checkout", result)
+            self.assertIn("observed", session.prompt)
+            self.assertIn(result["review_checkout"], session.prompt)
+            self.harness.close()
+
+    def test_commit_review_rejects_invalid_ids_and_non_text_files(self) -> None:
+        for value in ("", "HEAD", "--help", "deadbeef"):
+            with self.subTest(value=value), self.assertRaises(RelayError):
+                self.harness.start_review(str(self.root), value, value)
+        (self.root / "binary").write_bytes(b"binary\0data")
+        subprocess.run(["git", "-C", str(self.root), "add", "binary"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "binary"], check=True)
+        head = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        session = self.harness.start_review(str(self.root), head, head)
+        result = self.harness.process_response(session, '{"action":"request_files","paths":["binary"]}')
+        self.assertEqual(result[0]["type"], "error")
+        self.assertIn("binary file", result[0]["message"])
+
+    def test_commit_review_rejects_oversized_diff(self) -> None:
+        base = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        (self.root / "hello.txt").write_text("long change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "hello.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "change"], check=True)
+        target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        with patch("relay_harness.REVIEW_MAX_DIFF_BYTES", 10), self.assertRaisesRegex(RelayError, "exceeds"):
+            self.harness.start_review(str(self.root), base, target)
+
     def test_extract_consecutive_action_objects_from_fence(self) -> None:
         first = {"action": "apply_diff", "path": "hello.txt", "diff": 'line with } and "quotes"\n'}
         second = {"action": "request_listing", "path": "."}

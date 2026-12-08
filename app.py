@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from local_mcp import PRESETS
-from relay_harness import CommandProposal, Harness, RelayError, Session
+from relay_harness import CommandProposal, Harness, RelayError, Session, review_checkout_status
 
 
 DEFAULT_REPO = str(Path.cwd())
@@ -354,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/start":
                 session = HARNESS.start(values.get("repo", ""), values.get("task", ""))
                 self.send_redirect("/session?id=" + session.id)
+            elif parsed.path == "/start-review":
+                session = HARNESS.start_review(values.get("repo", ""), values.get("base", ""), values.get("target", ""))
+                self.send_redirect("/session?id=" + session.id)
             elif parsed.path == "/response":
                 sid = values["session"]
                 session = HARNESS.load(sid)
@@ -466,11 +469,30 @@ class Handler(BaseHTTPRequestHandler):
     <input class="primary" type="submit" value="Start session">
   </form>
 </div>
+<div class="card">
+  <h2>Review commits</h2>
+  <p>Compare two commit IDs. Approved commands and MCP tools may modify files.</p>
+  <form method="post" action="/start-review">
+    <label for="review-repo">Project folder for review</label>
+    <div class="row path-row">
+      <input id="review-repo" name="repo" value="{e(DEFAULT_REPO)}" required>
+      <button id="review-browse" type="button" aria-label="Browse review repository">Browse...</button>
+    </div>
+    <p id="review-picker-error" class="error" role="alert"></p>
+    <label for="base">Base commit ID (older)</label>
+    <input id="base" name="base" required>
+    <label for="target">Target commit ID (newer)</label>
+    <input id="target" name="target" required>
+    <br><br>
+    <input class="primary" type="submit" value="Start review">
+  </form>
+</div>
 <script>
-  const browse = document.getElementById("browse");
-  const repo = document.getElementById("repo");
-  const pickerError = document.getElementById("picker-error");
-  browse.addEventListener("click", async () => {{
+  function setupPicker(buttonId, inputId, errorId) {{
+    const browse = document.getElementById(buttonId);
+    const repo = document.getElementById(inputId);
+    const pickerError = document.getElementById(errorId);
+    browse.addEventListener("click", async () => {{
     browse.disabled = true;
     pickerError.textContent = "";
     try {{
@@ -487,7 +509,10 @@ class Handler(BaseHTTPRequestHandler):
     }} finally {{
       browse.disabled = false;
     }}
-  }});
+    }});
+  }}
+  setupPicker("browse", "repo", "picker-error");
+  setupPicker("review-browse", "review-repo", "review-picker-error");
 </script>
 """
         self.send_html(body)
@@ -502,6 +527,18 @@ class Handler(BaseHTTPRequestHandler):
             servers_html = mcp_panel(session)
         except (RelayError, OSError) as exc:
             servers_html = f'<div class="card error"><h2>Local MCP servers</h2><p>{h(exc)}</p></div>'
+        checkout_html = ""
+        if session.review_target:
+            status = review_checkout_status(Path(session.repo), session.review_target)
+            checkout_html = (
+                '<div class="card"><h2>Review execution context</h2>'
+                '<p>File requests use the target commit. Approved commands use the current checkout. '
+                'MCP servers start there, but tools may access other locations. '
+                'Commands and tools can modify files and are not sandboxed.</p>'
+                f'<p role="status">{h(status)}</p>'
+                '<p>Ignored files, external dependencies, and later changes can also affect results. '
+                'MCP servers may access other locations; Relay cannot verify what they inspect.</p></div>'
+            )
 
         latest = session.iterations[-1] if session.iterations else None
         message_html = ""
@@ -527,6 +564,8 @@ Its contents will stay out of this follow-up unless you approve.
                     message_html += f'<li>Chatbot marked the task complete: {h(action.get("summary", ""))}</li>'
         if message_html:
             message_html = f'<div class="card"><h2>Latest response</h2><ul>{message_html}</ul></div>'
+        if latest and session.review_target:
+            message_html += f'<div class="card"><h2>Review response</h2><pre>{h(latest.response)}</pre></div>'
 
         changes_html = ""
         changes = list(session.pending_changes)
@@ -630,7 +669,7 @@ Its contents will stay out of this follow-up unless you approve.
         prompt_html = f"""
 <div class="card">
   <h2>{prompt_label}</h2>
-  <p>{"Includes the task, repository structure, and response format." if not latest else "Contains only new results and status since the latest chatbot response."}</p>
+  <p>{"Includes the commit diff and review instructions." if not latest and session.review_target else "Includes the task, repository structure, and response format." if not latest else "Contains only new results and status since the latest chatbot response."}</p>
   <div class="row">
     <button id="copy-prompt" class="primary" type="button" {'disabled' if is_running else ''}>Copy {prompt_label.lower()}</button>
     <span id="copy-status" role="status" aria-live="polite"></span>
@@ -649,11 +688,13 @@ Its contents will stay out of this follow-up unless you approve.
     <div class="card">
       <h2>Session</h2>
       <p><strong>Repository:</strong> <code>{h(session.repo)}</code></p>
+      {f'<p><strong>Base:</strong> <code>{h(session.review_base)}</code><br><strong>Target:</strong> <code>{h(session.review_target)}</code></p>' if session.review_target else ''}
       <p><strong>Iterations:</strong> {len(session.iterations)}</p>
       <p><strong>Modified files:</strong> {files_html}</p>
-      <details><summary>Task</summary><pre>{h(session.task)}</pre></details>
+      {f'<details><summary>Task</summary><pre>{h(session.task)}</pre></details>' if not session.review_target else ''}
       {rollback_html}
     </div>
+    <div id="review-checkout">{checkout_html}</div>
     <div id="approved-commands">{approved_html}</div>
     <div id="mcp-panel">{servers_html}</div>
   </div>
@@ -765,7 +806,7 @@ Its contents will stay out of this follow-up unless you approve.
         const updated = new DOMParser().parseFromString(await page.text(), "text/html");
         const preview = document.querySelector("#prompt-panel details");
         const wasOpen = preview && preview.open;
-        for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel", "mcp-panel"]) {{
+        for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel", "mcp-panel", "review-checkout"]) {{
           document.getElementById(id).innerHTML = updated.getElementById(id).innerHTML;
         }}
         initializePresetForms();
