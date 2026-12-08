@@ -54,19 +54,43 @@ def validate_repo(repo_value: str) -> Path:
     repo = Path(repo_value).expanduser().resolve()
     if not repo.exists() or not repo.is_dir():
         raise RelayError("Repository path does not exist or is not a directory.")
-    run_git(repo, "rev-parse", "--is-inside-work-tree")
+    if run_git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+        raise RelayError("Choose a Git working directory, not the Git metadata directory.")
     return repo
 
 
 def safe_repo_path(repo: Path, value: str) -> Path:
     if not value or "\x00" in value:
         raise RelayError("Invalid empty or NUL-containing path.")
-    candidate = (repo / value).resolve()
+    requested = repo / value
+    candidate = requested.resolve()
     try:
-        candidate.relative_to(repo.resolve())
+        relative = candidate.relative_to(repo.resolve())
     except ValueError as exc:
         raise RelayError(f"Path escapes the repository: {value}") from exc
+    if any(part.casefold().rstrip(" ") == ".git" for part in relative.parts):
+        raise RelayError("Git metadata is not available through Relay file actions.")
+    if os.name == "nt" and any(":" in part or part.endswith((".", " ")) or Path(part).is_reserved()
+                               for part in relative.parts):
+        raise RelayError(f"Unsupported Windows file path: {value}")
+    if candidate != Path(os.path.abspath(requested)):
+        raise RelayError(f"File actions cannot follow filesystem links or aliases: {value}")
     return candidate
+
+
+def git_ignored(repo: Path, target: Path) -> bool:
+    relative = target.relative_to(repo).as_posix()
+    result = run_git(repo, "check-ignore", "-q", "--", "./" + relative, check=False)
+    if result.returncode not in (0, 1):
+        raise RelayError(result.stderr.strip() or f"Could not check Git ignore rules for {relative}.")
+    return result.returncode == 0
+
+
+def writable_repo_path(repo: Path, value: str) -> Path:
+    target = safe_repo_path(repo, value)
+    if git_ignored(repo, target):
+        raise RelayError(f"Relay does not modify Git-ignored files: {value}")
+    return target
 
 
 def discover_repository(repo: Path, limit: int = 2000) -> tuple[list[str], list[str]]:
@@ -231,6 +255,11 @@ def retrieve_files(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
     results = []
     for path in paths:
         try:
+            target = safe_repo_path(repo, path)
+            if target.is_file() and git_ignored(repo, target):
+                results.append({"type": "withheld", "path": target.relative_to(repo).as_posix(),
+                                "id": str(uuid.uuid4())})
+                continue
             results.append({"type": "file", "path": path, "content": read_text_file(repo, path)})
         except (RelayError, OSError) as exc:
             results.append({"type": "error", "message": str(exc)})
@@ -808,6 +837,8 @@ class Harness:
                     ])
                 elif result["type"] == "error":
                     context_parts.extend([f"File or listing request failed: {result['message']}", ""])
+                elif result["type"] == "withheld":
+                    context_parts.extend([f"Git-ignored file withheld: {result['path']}", ""])
                 else:
                     context_parts.extend([
                         f"### Requested {result['type']}: {result['path']}",
@@ -905,6 +936,18 @@ class Harness:
                 raise RelayError("Wait for the running command to finish before processing another response.")
             return self._process_response(session, response)
 
+    def share_ignored_file(self, session: Session, request_id: str) -> None:
+        with self.lock:
+            results = session.iterations[-1].request_results if session.iterations else []
+            result = next((r for r in results if r["type"] == "withheld" and r["id"] == request_id), None)
+            if result is None:
+                raise RelayError("This file request has expired or was already approved.")
+            path = result["path"]
+            content = read_text_file(Path(session.repo), path)
+            results[results.index(result)] = {"type": "file", "path": path, "content": content}
+            session.prompt = self.build_prompt(session)
+            self.save(session)
+
     def _process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
         actions = extract_actions(response)
         iteration = Iteration(
@@ -969,7 +1012,7 @@ class Harness:
     def queue_change(self, session: Session, path: str, messages: list[dict[str, Any]],
                      *, content: str = "", diff: str | None = None) -> None:
         repo = Path(session.repo)
-        target = safe_repo_path(repo, path)
+        target = writable_repo_path(repo, path)
         path = target.relative_to(repo).as_posix()
         if any(Path(item.path) == Path(path) for item in session.pending_changes):
             raise RelayError(f"Already awaiting approval: {path}. Apply or discard the current proposal first.")
@@ -1074,7 +1117,7 @@ class Harness:
             self.check_reviewed_changes(session, reviewed)
 
             def checked_file(change: Change) -> tuple[Path, bytes | None]:
-                target = safe_repo_path(repo, change.path)
+                target = writable_repo_path(repo, change.path)
                 if target != repo / change.path or (target.exists() and not target.is_file()):
                     raise RelayError(f"Target changed: {change.path}. Discard and request a new proposal.")
                 old = target.read_bytes() if target.exists() else None
@@ -1116,7 +1159,7 @@ class Harness:
         repo = Path(session.repo)
         restored: list[str] = []
         for path, snapshot in list(session.snapshots.items()):
-            target = safe_repo_path(repo, path)
+            target = writable_repo_path(repo, path)
             if snapshot["exists"]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(bytes.fromhex(snapshot["bytes"]))

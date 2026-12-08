@@ -349,6 +349,10 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.load(sid)
                 HARNESS.process_response(session, values.get("response", ""))
                 self.send_redirect("/session?id=" + sid)
+            elif parsed.path == "/share-file":
+                sid = values["session"]
+                HARNESS.share_ignored_file(HARNESS.load(sid), values["request"])
+                self.send_redirect("/session?id=" + sid)
             elif parsed.path in ("/apply", "/discard"):
                 sid = values["session"]
                 session = HARNESS.load(sid)
@@ -498,6 +502,14 @@ class Handler(BaseHTTPRequestHandler):
                     message_html += f'<li>{h(label)}: <code>{h(result["path"])}</code> included in the follow-up.</li>'
                 elif result["type"] == "error":
                     message_html += f'<li class="error">{h(result["message"])}</li>'
+                elif result["type"] == "withheld":
+                    message_html += f"""<li>Git-ignored file: <code>{h(result["path"])}</code>.
+Its contents will stay out of this follow-up unless you approve.
+<form method="post" action="/share-file">
+  <input type="hidden" name="session" value="{e(sid)}">
+  <input type="hidden" name="request" value="{e(result["id"])}">
+  <button type="submit">Include this file once</button>
+</form></li>"""
             for error in latest.errors:
                 message_html += f'<li class="error">{h(error)}</li>'
             for action in latest.actions:

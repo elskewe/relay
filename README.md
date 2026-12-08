@@ -22,7 +22,8 @@ Open `http://127.0.0.1:8765`. Set `RELAY_HOST`, `RELAY_PORT`, and `RELAY_STATE_D
 1. Enter a repository path or use **Browse...** to select a folder, then enter a coding task.
 2. Use **Copy initial prompt** to send the task to the chatbot.
 3. Paste the chatbot response back into Relay.
-4. Relay executes file/directory requests and queues changes or commands.
+4. Relay handles file requests automatically but asks before including a
+   Git-ignored file in the next message.
 5. Review diffs and approve changes before they are applied. If applying a
    batch stops with an error, check `git status` before retrying: earlier
    changes in the batch may already be on disk.
@@ -37,7 +38,8 @@ The session page shows the next step and summaries of requested files. Expand
 the message preview if you want to inspect the full text before copying it.
 Continue in the same chatbot conversation so it retains the earlier context.
 
-Relay never commits or pushes. Session state is stored outside the repository.
+Relay does not commit or push on its own. Approved commands and tools run
+with your permissions and can read files that Relay's file requests would withhold.
 
 The folder picker opens on the computer running Relay and requires Python's
 `tkinter` and a graphical desktop. Manual path entry remains available.

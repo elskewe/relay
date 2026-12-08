@@ -124,6 +124,25 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaises(RelayError):
             safe_repo_path(self.root, "../outside.txt")
 
+    def test_file_protection_applies_to_requests_edits_and_pending_changes(self) -> None:
+        session = self.harness.start(str(self.root), "Review settings")
+        (self.root / ".gitignore").write_text("private.txt\n")
+        (self.root / "private.txt").write_text("only-visible-if-approved")
+        for path in (".git/config", "private.txt"):
+            for action in ({"action": "replace_file", "content": "changed"},
+                           {"action": "apply_diff", "diff": "unused"}):
+                result = self.harness.process_response(session, json.dumps({**action, "path": path}))
+                self.assertEqual(result[0]["type"], "error")
+        result = self.harness.process_response(session, json.dumps(
+            {"action": "request_files", "paths": [".git/config", "private.txt", "hello.txt"]}))
+        self.assertEqual([r["type"] for r in result], ["error", "withheld", "file"])
+        self.assertNotIn("only-visible-if-approved", self.harness.session_path(session.id).read_text())
+        self.harness.process_response(session, '{"action":"replace_file","path":"new.txt","content":"new"}')
+        (self.root / ".gitignore").write_text("new.txt\n")
+        with self.assertRaisesRegex(RelayError, "ignored"):
+            self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertFalse((self.root / "new.txt").exists())
+
     def test_requested_files_and_listings_are_in_persisted_prompt(self) -> None:
         content = "A" * 13000 + "\n```\nend\n"
         (self.root / "hello.txt").write_text(content, encoding="utf-8")

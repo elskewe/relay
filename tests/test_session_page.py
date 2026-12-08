@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import subprocess
+import tempfile
 import time
 import unittest
 import json
@@ -9,11 +11,12 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from html.parser import HTMLParser
+from pathlib import Path
 from unittest.mock import patch
 
 import app
 from local_mcp import ServerConfig
-from relay_harness import Change, CommandProposal, Iteration, SavedMCPServer, Session
+from relay_harness import Change, CommandProposal, Harness, Iteration, SavedMCPServer, Session
 
 
 class PageElements(HTMLParser):
@@ -113,6 +116,38 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("No follow-up is needed", page)
         self.assertIn("Chatbot marked the task complete: Done", page)
         self.assertNotIn('id="copy-prompt"', page)
+
+    def test_ignored_file_requires_a_fresh_approval_for_each_request(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp, "repo")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / ".gitignore").write_text("private*\n")
+            (repo / "private1").write_text("first-file-contents")
+            (repo / "private2").write_text("other-file-contents")
+            harness = Harness(Path(temp, "state"))
+            session = harness.start(str(repo), "Inspect configuration")
+            action = '{"action":"request_files","paths":["private1","private2"]}'
+            first, second = harness.process_response(session, action)
+            def approve(request_id: str) -> str:
+                body = urllib.parse.urlencode({"session": session.id, "request": request_id}).encode()
+                with urllib.request.urlopen(self.url.replace("/session?id=test", "/share-file"), body) as response:
+                    return response.read().decode()
+            with patch.object(app, "HARNESS", harness):
+                with urllib.request.urlopen(self.url.replace("id=test", "id=" + session.id)) as response:
+                    page = response.read().decode()
+                self.assertIn(f'name="request" value="{first["id"]}"', page)
+                self.assertNotIn("first-file-contents", page)
+                approved_page = approve(first["id"])
+                self.assertIn("first-file-contents", approved_page)
+                self.assertNotIn("other-file-contents", approved_page)
+                with self.assertRaises(urllib.error.HTTPError) as replay:
+                    approve(first["id"])
+                self.assertEqual(replay.exception.code, 400)
+                harness.process_response(session, action)
+                self.assertNotIn("first-file-contents", session.prompt)
+                with self.assertRaises(urllib.error.HTTPError) as stale:
+                    approve(second["id"])
+                self.assertEqual(stale.exception.code, 400)
 
     def test_running_and_finished_command_states(self) -> None:
         command = CommandProposal(
