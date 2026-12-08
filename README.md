@@ -53,11 +53,17 @@ Commands saved before round tracking was introduced appear under **Earlier comma
 
 ## Response protocol
 
-Return one or more actions in a fenced JSON block:
+Return actions in a fenced JSON block as one object or an array of objects:
 
 ```json
-{"action":"request_files","paths":["src/app.py"]}
+[
+  {"action":"request_files","paths":["src/app.py"]},
+  {"action":"request_listing","path":"src"}
+]
 ```
+
+For compatibility, consecutive JSON objects separated by whitespace in a single fenced block are also accepted.
+Malformed batches are rejected without processing any of their actions.
 
 Supported actions:
 

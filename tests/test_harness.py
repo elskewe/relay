@@ -33,6 +33,49 @@ class HarnessTests(unittest.TestCase):
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
 
+    def test_extract_consecutive_action_objects_from_fence(self) -> None:
+        first = {"action": "apply_diff", "path": "hello.txt", "diff": 'line with } and "quotes"\n'}
+        second = {"action": "request_listing", "path": "."}
+        response = f"Analysis\n```json\n{json.dumps(first)}\n{json.dumps(second)}\n```"
+        self.assertEqual(extract_actions(response), [first, second])
+        self.assertEqual(extract_actions(f"```json\n{json.dumps([first, second])}\n```"), [first, second])
+
+    def test_consecutive_actions_still_require_approval(self) -> None:
+        session = self.harness.start(str(self.root), "Propose actions")
+        change = {"action": "replace_file", "path": "hello.txt", "content": "changed"}
+        command = {"action": "run_command", "command": "echo proposed", "cwd": "."}
+        response = f"```json\n{json.dumps(change)}\n{json.dumps(command)}\n```"
+
+        messages = self.harness.process_response(session, response)
+
+        self.assertEqual([message["type"] for message in messages], ["change", "command"])
+        self.assertEqual(len(session.pending_changes), 1)
+        self.assertEqual(len(session.pending_commands), 1)
+        self.assertEqual(session.pending_commands[0].status, "pending")
+        self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_invalid_action_batch_is_rejected_with_parse_error(self) -> None:
+        session = self.harness.start(str(self.root), "Process response")
+        first = '{"action":"replace_file","path":"new.txt","content":"new"}'
+        for response in (
+            f'```json\n{first}\n{{"action":\n```',
+            f'```json\n{first}\n```\n```json\n{{"action":\n```',
+            f'```json\n{first}\n[{{"action":"complete"}}]\n```',
+            f'```json\n{first}',
+        ):
+            with self.subTest(response=response):
+                messages = self.harness.process_response(session, response)
+                self.assertEqual(messages[0]["type"], "error")
+                self.assertNotEqual(messages[0]["message"], "No valid actions found. Reply with actions in a JSON code block.")
+                self.assertIn(messages[0]["message"], session.prompt)
+                self.assertEqual(session.iterations[-1].actions, [])
+                self.assertFalse(session.pending_changes)
+                self.assertFalse((self.root / "new.txt").exists())
+
+        self.assertIn("line 2, column", self.harness.process_response(
+            session, f'```json\n{first}\n{{"action":\n```'
+        )[0]["message"])
+
     def test_prompt_provides_usable_action_examples(self) -> None:
         session = self.harness.start(str(self.root), "Inspect actions")
         examples_by_action = {}

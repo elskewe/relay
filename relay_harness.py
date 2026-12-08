@@ -291,7 +291,6 @@ def retrieve_search(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
 def extract_actions(text: str) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
 
-    # Prefer fenced JSON and tolerate one or more action objects.
     lines = text.splitlines()
     in_fence = False
     fence_lines: list[str] = []
@@ -306,10 +305,13 @@ def extract_actions(text: str) -> list[dict[str, Any]]:
             in_fence = False
             payload = "\n".join(fence_lines).strip()
             if fence_language in ("", "json") and payload:
-                actions.extend(decode_action_payload(payload))
+                if fence_language == "json" or payload.startswith(("{", "[")):
+                    actions.extend(decode_action_payload(payload, allow_consecutive=True))
         elif in_fence:
             fence_lines.append(line)
 
+    if in_fence and fence_language == "json":
+        raise RelayError("Unclosed JSON code block. Close the block and retry.")
     if not actions:
         stripped = text.strip()
         if stripped.startswith("{") or stripped.startswith("["):
@@ -323,11 +325,35 @@ def fenced_text(content: str, language: str = "") -> str:
     return f"{fence}{language}\n{content}\n{fence}"
 
 
-def decode_action_payload(payload: str) -> list[dict[str, Any]]:
+def decode_action_payload(payload: str, *, allow_consecutive: bool = False) -> list[dict[str, Any]]:
     try:
         value = json.loads(payload)
-    except json.JSONDecodeError:
-        return []
+    except json.JSONDecodeError as exc:
+        if not allow_consecutive or exc.msg != "Extra data":
+            raise RelayError(
+                f"Invalid action JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}. "
+                "Retry with a single JSON object or array of actions."
+            ) from exc
+        decoder = json.JSONDecoder()
+        values = []
+        index = 0
+        while index < len(payload):
+            try:
+                item, end = decoder.raw_decode(payload, index)
+            except json.JSONDecodeError as item_exc:
+                raise RelayError(
+                    f"Invalid action JSON at line {item_exc.lineno}, column {item_exc.colno}: {item_exc.msg}. "
+                    "Retry with a single JSON object or array of actions."
+                ) from item_exc
+            if not isinstance(item, dict):
+                raise RelayError("Consecutive JSON values must all be action objects. Retry with an array of actions.")
+            values.append(item)
+            index = end
+            while index < len(payload) and payload[index] in " \t\r\n":
+                index += 1
+            if index < len(payload) and index == end:
+                raise RelayError("Consecutive JSON action objects must be separated by whitespace. Retry with an array of actions.")
+        return values
     if isinstance(value, dict):
         if "actions" in value and isinstance(value["actions"], list):
             return [item for item in value["actions"] if isinstance(item, dict)]
@@ -930,7 +956,10 @@ class Harness:
             "```",
             "",
             "## Required response format",
-            "Return one or more actions in a ```json fenced block.",
+            "Return actions in a single ```json fenced block containing one JSON object or an array of action objects.",
+            "For multiple actions, use an array, for example:",
+            '```json\n[{"action":"request_files","paths":["src/app.py"]},'
+            '{"action":"request_listing","path":"src"}]\n```',
             "",
             "Actions:",
             *(
@@ -968,7 +997,12 @@ class Harness:
             self.save(session)
 
     def _process_response(self, session: Session, response: str) -> list[dict[str, Any]]:
-        actions = extract_actions(response)
+        parse_error = None
+        try:
+            actions = extract_actions(response)
+        except RelayError as exc:
+            actions = []
+            parse_error = str(exc)
         iteration = Iteration(
             number=len(session.iterations) + 1,
             response=response,
@@ -980,7 +1014,7 @@ class Harness:
         messages: list[dict[str, Any]] = []
         action_registry = self.action_registry()
         if not actions:
-            error = "No valid actions found. Reply with actions in a JSON code block."
+            error = parse_error or "No valid actions found. Reply with actions in a JSON code block."
             iteration.errors.append(error)
             messages.append({"type": "error", "message": error})
         for action in actions:
