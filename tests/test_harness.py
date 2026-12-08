@@ -92,6 +92,8 @@ class HarnessTests(unittest.TestCase):
             "search_files": {"query": str},
             "replace_file": {"path": str, "content": str},
             "apply_diff": {"path": str, "diff": str},
+            "delete_file": {"path": str},
+            "move_file": {"path": str, "destination": str},
             "run_command": {"command": (str, list)},
             "complete": {"summary": str},
         }
@@ -443,6 +445,80 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(reloaded.modified_files, ["hello.txt"])
         self.assertEqual([change.path for change in reloaded.pending_changes], ["sub/file"])
         self.assertEqual(bytes.fromhex(reloaded.snapshots["hello.txt"]["bytes"]).splitlines(), [b"hello"])
+
+
+    def test_delete_file_apply_and_rollback(self) -> None:
+        session = self.harness.start(str(self.root), "Delete hello")
+        messages = self.harness.process_response(
+            session, '{"action":"delete_file","path":"hello.txt"}'
+        )
+        self.assertEqual(messages[0]["type"], "change")
+        self.assertEqual(session.pending_changes[0].type, "delete")
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertFalse((self.root / "hello.txt").exists())
+        self.harness.rollback(session)
+        self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_delete_missing_file_is_rejected(self) -> None:
+        session = self.harness.start(str(self.root), "Delete missing")
+        messages = self.harness.process_response(
+            session, '{"action":"delete_file","path":"missing.txt"}'
+        )
+        self.assertEqual(messages[0]["type"], "error")
+        self.assertFalse(session.pending_changes)
+
+    def test_move_file_apply_and_rollback(self) -> None:
+        session = self.harness.start(str(self.root), "Move hello")
+        messages = self.harness.process_response(
+            session, '{"action":"move_file","path":"hello.txt","destination":"renamed.txt"}'
+        )
+        self.assertEqual(messages[0]["type"], "change")
+        self.assertEqual(session.pending_changes[0].type, "move")
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertFalse((self.root / "hello.txt").exists())
+        self.assertEqual((self.root / "renamed.txt").read_text(encoding="utf-8"), "hello\n")
+        self.harness.rollback(session)
+        self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
+        self.assertFalse((self.root / "renamed.txt").exists())
+
+    def test_move_rejects_existing_destination_and_self(self) -> None:
+        (self.root / "other.txt").write_text("other\n")
+        session = self.harness.start(str(self.root), "Move")
+        messages = self.harness.process_response(
+            session, '{"action":"move_file","path":"hello.txt","destination":"other.txt"}'
+        )
+        self.assertEqual(messages[0]["type"], "error")
+        messages = self.harness.process_response(
+            session, '{"action":"move_file","path":"hello.txt","destination":"hello.txt"}'
+        )
+        self.assertEqual(messages[0]["type"], "error")
+        self.assertFalse(session.pending_changes)
+
+    def test_binary_file_operations_apply_and_rollback(self) -> None:
+        for action in ("delete_file", "move_file"):
+            for content in (b"\xff\x00binary", b"text\x00binary"):
+                with self.subTest(action=action, content=content):
+                    source = self.root / "binary.dat"
+                    destination = self.root / "moved.dat"
+                    source.write_bytes(content)
+                    session = self.harness.start(str(self.root), "Operate on binary file")
+                    proposal = {"action": action, "path": "binary.dat"}
+                    if action == "move_file":
+                        proposal["destination"] = "moved.dat"
+
+                    messages = self.harness.process_response(session, json.dumps(proposal))
+
+                    self.assertEqual(messages[0]["type"], "change")
+                    self.assertIn("Binary file", session.pending_changes[0].preview)
+                    self.assertEqual(source.read_bytes(), content)
+                    self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+                    self.assertFalse(source.exists())
+                    if action == "move_file":
+                        self.assertEqual(destination.read_bytes(), content)
+                    self.harness.rollback(session)
+                    self.assertEqual(source.read_bytes(), content)
+                    self.assertFalse(destination.exists())
+                    source.unlink()
 
 
 if __name__ == "__main__":

@@ -375,6 +375,16 @@ def unified_diff(path: str, before: str, after: str) -> str:
     return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
+def file_operation_preview(path: str, data: bytes, *, delete: bool) -> str:
+    if b"\x00" in data:
+        return f"Binary file ({len(data)} bytes); content not shown."
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"Binary file ({len(data)} bytes); content not shown."
+    return unified_diff(path, text, "") if delete else unified_diff(path, "", text)
+
+
 def file_version(data: bytes | None) -> str:
     return "absent" if data is None else hashlib.sha256(data).hexdigest()
 
@@ -415,6 +425,7 @@ class Change:
     diff: str = ""
     preview: str = ""
     base_version: str | None = None
+    destination: str = ""
 
 
 @dataclass
@@ -728,6 +739,14 @@ class Harness:
             "apply_diff": ActionSpec(
                 '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`',
                 self._handle_apply_diff,
+            ),
+            "delete_file": ActionSpec(
+                '- Delete file: `{"action":"delete_file","path":"src/app.py"}`',
+                self._handle_delete_file,
+            ),
+            "move_file": ActionSpec(
+                '- Move file: `{"action":"move_file","path":"src/app.py","destination":"src/main.py"}`',
+                self._handle_move_file,
             ),
             "request_mcp_tools": ActionSpec(
                 'Request MCP tool schemas with `{"action":"request_mcp_tools","server":"{server}","tools":["{tool}"]}`.',
@@ -1062,6 +1081,25 @@ class Harness:
             raise RelayError("apply_diff requires string diff.")
         self.queue_change(session, path, messages, diff=diff_text)
 
+    def _handle_delete_file(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        path = action.get("path")
+        if not isinstance(path, str):
+            raise RelayError("delete_file requires a string path.")
+        self.queue_delete(session, path, messages)
+
+    def _handle_move_file(
+        self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
+    ) -> None:
+        path = action.get("path")
+        destination = action.get("destination")
+        if not isinstance(path, str):
+            raise RelayError("move_file requires a string path.")
+        if not isinstance(destination, str):
+            raise RelayError("move_file requires a string destination.")
+        self.queue_move(session, path, destination, messages)
+
     def queue_change(self, session: Session, path: str, messages: list[dict[str, Any]],
                      *, content: str = "", diff: str | None = None) -> None:
         repo = Path(session.repo)
@@ -1081,6 +1119,51 @@ class Harness:
         change = Change(id=str(uuid.uuid4()), path=path, type="delete" if after is None else "replace",
                         content=new_text, preview=unified_diff(path, old_text, new_text),
                         base_version=file_version(before))
+        session.pending_changes.append(change)
+        messages.append({"type": "change", "change": vars(change)})
+
+    def queue_delete(self, session: Session, path: str, messages: list[dict[str, Any]]) -> None:
+        repo = Path(session.repo)
+        target = writable_repo_path(repo, path)
+        path = target.relative_to(repo).as_posix()
+        for item in session.pending_changes:
+            if item.path == path or (item.type == "move" and item.destination == path):
+                raise RelayError(f"Already awaiting a change: {path}. Apply or discard the current proposals first.")
+        if not target.exists():
+            raise RelayError(f"File does not exist: {path}")
+        if not target.is_file():
+            raise RelayError(f"Not a regular file: {path}")
+        try:
+            before = target.read_bytes()
+        except OSError as exc:
+            raise RelayError(f"Could not read file {path}: {exc}") from exc
+        change = Change(id=str(uuid.uuid4()), path=path, type="delete", content="",
+                        preview=file_operation_preview(path, before, delete=True), base_version=file_version(before))
+        session.pending_changes.append(change)
+        messages.append({"type": "change", "change": vars(change)})
+
+    def queue_move(self, session: Session, path: str, destination: str, messages: list[dict[str, Any]]) -> None:
+        repo = Path(session.repo)
+        source = writable_repo_path(repo, path)
+        dest = writable_repo_path(repo, destination)
+        path = source.relative_to(repo).as_posix()
+        destination = dest.relative_to(repo).as_posix()
+        if path == destination:
+            raise RelayError("Source and destination are the same file.")
+        for item in session.pending_changes:
+            if item.path in (path, destination) or (item.type == "move" and item.destination in (path, destination)):
+                raise RelayError(f"Already awaiting a change involving {path} or {destination}. Apply or discard the current proposals first.")
+        if not source.exists() or not source.is_file():
+            raise RelayError(f"Source file does not exist: {path}")
+        if dest.exists():
+            raise RelayError(f"Destination already exists: {destination}")
+        try:
+            before = source.read_bytes()
+        except OSError as exc:
+            raise RelayError(f"Could not read file {path}: {exc}") from exc
+        preview = f"Move: {path} -> {destination}\n\n" + file_operation_preview(destination, before, delete=False)
+        change = Change(id=str(uuid.uuid4()), path=path, type="move", content="",
+                        destination=destination, preview=preview, base_version=file_version(before))
         session.pending_changes.append(change)
         messages.append({"type": "change", "change": vars(change)})
 
@@ -1174,8 +1257,14 @@ class Harness:
                 if target != repo / change.path or (target.exists() and not target.is_file()):
                     raise RelayError(f"Target changed: {change.path}. Discard and request a new proposal.")
                 old = target.read_bytes() if target.exists() else None
-                if change.base_version != file_version(old) or change.type not in ("replace", "delete"):
+                if change.base_version != file_version(old) or change.type not in ("replace", "delete", "move"):
                     raise RelayError(f"Outdated preview for {change.path}. Discard and request a new proposal.")
+                if change.type == "move":
+                    destination = writable_repo_path(repo, change.destination)
+                    if destination != repo / change.destination:
+                        raise RelayError(f"Destination changed: {change.destination}. Discard and request a new proposal.")
+                    if destination.exists():
+                        raise RelayError(f"Destination appeared: {change.destination}. Discard and request a new proposal.")
                 return target, old
 
             for change in session.pending_changes:
@@ -1186,18 +1275,27 @@ class Harness:
                 if change.path not in session.snapshots:
                     session.snapshots[change.path] = {"exists": old is not None,
                                                       "bytes": old.hex() if old is not None else None}
+                if change.type == "move" and change.destination not in session.snapshots:
+                    session.snapshots[change.destination] = {"exists": False, "bytes": None}
                 self.save(session)
                 if change.type == "delete":
                     target.unlink()
+                elif change.type == "move":
+                    destination = repo / change.destination
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(target, destination)
+                    if change.destination not in session.modified_files:
+                        session.modified_files.append(change.destination)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(change.content, encoding="utf-8", newline="")
                 if change.path not in session.modified_files:
                     session.modified_files.append(change.path)
+                applied_paths = [change.path, change.destination] if change.type == "move" else [change.path]
                 applied.append(change.path)
                 session.pending_changes.remove(change)
                 if session.iterations:
-                    session.iterations[-1].events.append({"type": "applied", "paths": [change.path]})
+                    session.iterations[-1].events.append({"type": "applied", "paths": applied_paths})
                 session.prompt = self.build_prompt(session)
                 self.save(session)
             return applied

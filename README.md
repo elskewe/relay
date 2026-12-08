@@ -72,6 +72,8 @@ Supported actions:
 - `search_files`: literal `query`, optional directory `path` and repository-relative `glob` (case-insensitive)
 - `replace_file`: `path`, `content`
 - `apply_diff`: `path`, `diff`
+- `delete_file`: `path` (proposes removing a tracked file; requires approval before applying)
+- `move_file`: `path`, `destination` (proposes renaming a file; requires approval before applying)
 - `run_command`: `command`, `cwd`
 - `complete`: `summary`
 
