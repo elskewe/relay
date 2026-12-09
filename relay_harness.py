@@ -194,7 +194,7 @@ def writable_repo_path(repo: Path, value: str) -> Path:
     return target
 
 
-def discover_repository(repo: Path, limit: int | None = None) -> tuple[list[str], list[str]]:
+def discover_repository(repo: Path) -> tuple[list[str], list[str]]:
     output = run_git(
         repo,
         "ls-files",
@@ -211,8 +211,6 @@ def discover_repository(repo: Path, limit: int | None = None) -> tuple[list[str]
             directories.add("/".join(parts[:index]) + "/")
     names = sorted(set(names), key=str.lower)
     dirs = sorted(directories, key=str.lower)
-    if limit is not None and len(names) > limit:
-        names = names[:limit]
     return names, dirs
 
 
@@ -357,7 +355,10 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     prefix = "" if relative_base == "." else relative_base + "/"
     pattern = glob.replace("\\", "/")
 
-    files, _ = discover_repository(repo, limit=SEARCH_MAX_FILES + 1)
+    files = [
+        name for name in (name.replace("\\", "/") for name in discover_repository(repo)[0])
+        if name.startswith(prefix) and (not pattern or fnmatch.fnmatchcase(name, pattern))
+    ]
     truncated = len(files) > SEARCH_MAX_FILES
     files = files[:SEARCH_MAX_FILES]
     query_folded = query.casefold()
@@ -368,9 +369,6 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     total_bytes = 0
 
     for name in files:
-        normalized = name.replace("\\", "/")
-        if not normalized.startswith(prefix) or (pattern and not fnmatch.fnmatchcase(normalized, pattern)):
-            continue
         try:
             target = safe_repo_path(repo, name)
             if not target.is_file():
@@ -413,7 +411,7 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
                 snippet = "..." + snippet
             if end < len(line):
                 snippet += "..."
-            matches.append(f"{normalized}:{line_number}: {snippet}")
+            matches.append(f"{name}:{line_number}: {snippet}")
         if truncated and len(matches) == SEARCH_MAX_MATCHES:
             break
 

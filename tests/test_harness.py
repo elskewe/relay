@@ -322,6 +322,19 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("notes.txt", messages[0]["content"])
         self.assertIn("Search results for 'NEEDLE' in src", session.prompt)
 
+    def test_search_files_applies_file_limit_after_filtering(self) -> None:
+        files = [f"a/file_{index:04}.txt" for index in range(2100)] + ["z/late.txt"]
+        (self.root / "z").mkdir()
+        (self.root / "z" / "late.txt").write_text("needle\n", encoding="utf-8")
+        session = self.harness.start(str(self.root), "Find a symbol")
+        git_files = subprocess.CompletedProcess([], 0, stdout="\0".join(files))
+        with patch("relay_harness.run_git", return_value=git_files):
+            messages = self.harness.process_response(
+                session, json.dumps({"action": "search_files", "query": "needle", "path": "z"}),
+            )
+        self.assertIn("z/late.txt:1: needle", messages[0]["content"])
+        self.assertNotIn("Search was truncated", messages[0]["content"])
+
     def test_search_files_caps_matches_and_rejects_repo_escape(self) -> None:
         (self.root / "hello.txt").write_text("needle\n" * 60, encoding="utf-8")
         session = self.harness.start(str(self.root), "Search with limits")
