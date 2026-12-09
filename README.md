@@ -75,7 +75,7 @@ Malformed batches are rejected without processing any of their actions.
 Supported actions:
 
 - `request_files`: `paths`
-- `request_listing`: `path`
+- `request_listing`: `path`, optional `recursive` (`true` lists every file below `path`, capped at 1000 entries)
 - `search_files`: literal `query`, optional directory `path` and repository-relative `glob` (case-insensitive)
 - `replace_file`: `path`, `content`
 - `apply_diff`: `path`, `diff`

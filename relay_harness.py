@@ -28,6 +28,7 @@ SEARCH_MAX_QUERY_LENGTH = 500
 SEARCH_MAX_LINE_LENGTH = 240
 REVIEW_MAX_DIFF_BYTES = 2_000_000
 STRUCTURE_MAX_ENTRIES = 100
+LISTING_MAX_ENTRIES = 1000
 
 
 class RelayError(Exception):
@@ -113,20 +114,12 @@ def review_requests(repo: Path, commit: str, action: dict[str, Any]) -> list[dic
     entries = review_tree(repo, commit)
     kind = action["action"]
     if kind == "request_listing":
-        path = action.get("path", "")
-        if not isinstance(path, str):
-            raise RelayError("request_listing requires a string path.")
+        path, recursive = listing_arguments(action)
         path = review_path(path) if path and path != "." else ""
         prefix = path + "/" if path else ""
-        items = set()
-        for name in entries:
-            if name.startswith(prefix):
-                remaining = name[len(prefix):]
-                first, separator, _ = remaining.partition("/")
-                items.add(first + ("/" if separator else ""))
         if path and not any(name.startswith(prefix) for name in entries):
             raise RelayError(f"Directory does not exist in target commit: {path}")
-        return [{"type": "listing", "path": path or ".", "content": "\n".join(sorted(items, key=str.lower)) or "(empty)"}]
+        return [{"type": "listing", "path": path or ".", "content": format_listing(entries, prefix, recursive)}]
     paths = action.get("paths")
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise RelayError("request_files requires a list of string paths.")
@@ -312,29 +305,47 @@ def read_text_file(repo: Path, value: str, max_bytes: int = 2_000_000) -> str:
         raise RelayError(f"File is not UTF-8 text: {value}") from exc
 
 
-def directory_listing(repo: Path, value: str = "") -> str:
+def listing_arguments(action: dict[str, Any]) -> tuple[str, bool]:
+    path = action.get("path", "")
+    recursive = action.get("recursive", False)
+    if not isinstance(path, str):
+        raise RelayError("request_listing requires a string path.")
+    if not isinstance(recursive, bool):
+        raise RelayError("request_listing recursive must be a boolean.")
+    return path, recursive
+
+
+def format_listing(files: Iterable[str], prefix: str, recursive: bool = False) -> str:
+    """List files below prefix; non-recursive listings collapse nested files into their top folder."""
+    remainders = [
+        name[len(prefix):] for name in (name.replace("\\", "/") for name in files)
+        if name.startswith(prefix) and len(name) > len(prefix)
+    ]
+    if recursive:
+        # Plain path ordering keeps each folder's contents contiguous, so the nesting stays readable.
+        items = sorted(set(remainders), key=lambda item: (item.casefold().split("/"), item))
+    else:
+        folders = {remainder.split("/", 1)[0] + "/" for remainder in remainders if "/" in remainder}
+        names = {remainder for remainder in remainders if "/" not in remainder}
+        items = sorted(folders, key=str.lower) + sorted(names, key=str.lower)
+    if not items:
+        return "(empty)"
+    if len(items) > LISTING_MAX_ENTRIES:
+        omitted = len(items) - LISTING_MAX_ENTRIES
+        items = items[:LISTING_MAX_ENTRIES] + [
+            f"... {omitted} more entries omitted; list a subdirectory to see them."
+        ]
+    return "\n".join(items)
+
+
+def directory_listing(repo: Path, value: str = "", recursive: bool = False) -> str:
     base = safe_repo_path(repo, value or ".")
     if not base.exists() or not base.is_dir():
         raise RelayError(f"Directory does not exist: {value or '.'}")
 
-    files, dirs = discover_repository(repo)
     relative = base.relative_to(repo.resolve()).as_posix()
     prefix = "" if relative == "." else relative + "/"
-    immediate_dirs: set[str] = set()
-    immediate_files: set[str] = set()
-    for directory in dirs:
-        if directory.startswith(prefix):
-            remainder = directory[len(prefix):]
-            if remainder and "/" not in remainder.rstrip("/"):
-                immediate_dirs.add(remainder.rstrip("/") + "/")
-    for name in files:
-        normalized = name.replace("\\", "/")
-        if normalized.startswith(prefix):
-            remainder = normalized[len(prefix):]
-            if remainder and "/" not in remainder:
-                immediate_files.add(remainder)
-    items = sorted(immediate_dirs, key=str.lower) + sorted(immediate_files, key=str.lower)
-    return "\n".join(items) if items else "(empty)"
+    return format_listing(discover_repository(repo)[0], prefix, recursive)
 
 
 def search_repository(repo: Path, query: str, path: str = "", glob: str = "") -> dict[str, str]:
@@ -449,11 +460,9 @@ def retrieve_files(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def retrieve_listing(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
-    path = action.get("path", "")
-    if not isinstance(path, str):
-        return [{"type": "error", "message": "request_listing requires a string path."}]
     try:
-        return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path)}]
+        path, recursive = listing_arguments(action)
+        return [{"type": "listing", "path": path or ".", "content": directory_listing(repo, path, recursive)}]
     except (RelayError, OSError) as exc:
         return [{"type": "error", "message": str(exc)}]
 
@@ -909,7 +918,8 @@ class Harness:
                 request_handler=retrieve_files,
             ),
             "request_listing": ActionSpec(
-                '- Request directory: `{"action":"request_listing","path":"src"}`',
+                '- Request directory: `{"action":"request_listing","path":"src","recursive":true}` '
+                "(recursive is optional; when true, lists every file below path)",
                 request_handler=retrieve_listing,
             ),
             "search_files": ActionSpec(

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from relay_harness import Harness, RelayError, extract_actions, safe_repo_path
+from relay_harness import LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, safe_repo_path
 
 
 class HarnessTests(unittest.TestCase):
@@ -384,6 +384,31 @@ class HarnessTests(unittest.TestCase):
         with patch("relay_harness.run_git", return_value=git_files):
             self.harness.process_response(session, '{"action":"request_listing","path":"z"}')
         self.assertIn("### Requested listing: z\n```\nlate.txt\n```", session.prompt)
+
+    def test_recursive_listing_includes_nested_files(self) -> None:
+        files = ["src/b.py", "src/a/deep/x.py", "src/a.py", "src/a/y.py", "other/z.py"]
+        (self.root / "src").mkdir()
+        session = self.harness.start(str(self.root), "Inspect files")
+        git_files = subprocess.CompletedProcess([], 0, stdout="\0".join(files))
+        with patch("relay_harness.run_git", return_value=git_files):
+            messages = self.harness.process_response(
+                session, '{"action":"request_listing","path":"src","recursive":true}'
+            )
+            invalid = self.harness.process_response(
+                session, '{"action":"request_listing","path":"src","recursive":"yes"}'
+            )
+        self.assertEqual(messages[0]["content"], "a/deep/x.py\na/y.py\na.py\nb.py")
+        self.assertEqual(invalid[0]["type"], "error")
+
+    def test_recursive_listing_is_truncated(self) -> None:
+        files = [f"a/file_{index:04}.txt" for index in range(LISTING_MAX_ENTRIES + 5)]
+        session = self.harness.start(str(self.root), "Inspect files")
+        git_files = subprocess.CompletedProcess([], 0, stdout="\0".join(files))
+        with patch("relay_harness.run_git", return_value=git_files):
+            messages = self.harness.process_response(session, '{"action":"request_listing","recursive":true}')
+        lines = messages[0]["content"].splitlines()
+        self.assertEqual(len(lines), LISTING_MAX_ENTRIES + 1)
+        self.assertIn("5 more entries omitted", lines[-1])
 
     def test_requested_files_and_listings_are_in_persisted_prompt(self) -> None:
         content = "A" * 13000 + "\n```\nend\n"
