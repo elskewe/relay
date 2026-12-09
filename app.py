@@ -602,19 +602,25 @@ Its contents will stay out of this follow-up unless you approve.
             ))
             if None in grouped:
                 rounds.append(None)
+            history_html: list[str] = []
+            history_count = 0
+            history_open = False
             for number in rounds:
-                if number != current_round or number is None:
+                is_previous = number != current_round or number is None
+                round_commands = grouped.get(number, [])
+                round_html = ""
+                if is_previous:
                     heading = f"Round {number} (previous)" if number is not None else "Earlier commands (round unknown)"
-                    commands_html += f"<h3>{h(heading)}</h3>"
-                for command in grouped.get(number, []):
-                    commands_html += f"""
+                    round_html = f"<h3>{h(heading)}</h3>"
+                for command in round_commands:
+                    round_html += f"""
 <section data-command-id="{e(command.id)}" data-command-status="{e(command.status)}">
 <h4>{h(command.command)}</h4>
 <p>{"MCP server: " + h(command.mcp_server) if command.mcp_server else "Working directory: <code>" + h(command.cwd) + "</code>"}</p>
 <p class="command-status" role="status">{h(command_status_text(command))}</p>
 """
                     if command.mcp_server is not None:
-                        commands_html += (
+                        round_html += (
                             "<p class=\"error\">This tool may execute arbitrary code or change files outside the repository. "
                             "Relay cannot preview or roll back tool side effects. Review all arguments.</p>"
                             f"<pre>{h(json.dumps(command.mcp_arguments, ensure_ascii=False, indent=2))}</pre>"
@@ -622,20 +628,32 @@ Its contents will stay out of this follow-up unless you approve.
                     if command.status == "executed" and command.result:
                         result = command.result
                         if "mcp_result" in result:
-                            commands_html += f"<details><summary>MCP result</summary><pre>{h(json.dumps(result['mcp_result'], ensure_ascii=False, indent=2))}</pre></details>"
+                            round_html += f"<details><summary>MCP result</summary><pre>{h(json.dumps(result['mcp_result'], ensure_ascii=False, indent=2))}</pre></details>"
                         else:
-                            commands_html += f"""
+                            round_html += f"""
 <pre>STDOUT\n{h(result['stdout'])}\n\nSTDERR\n{h(result['stderr'])}</pre>
 """
                     elif command.status != "running":
-                        commands_html += f"""
+                        round_html += f"""
 <form method="post" action="/execute" class="row command-form">
   <input type="hidden" name="session" value="{e(sid)}">
   <input type="hidden" name="proposal" value="{e(command.id)}">
   <input class="primary" type="submit" value="{'Approve and retry' if command.status == 'interrupted' else 'Approve tool call' if command.mcp_server else 'Approve and execute'}" {'disabled' if is_running else ''}>
 </form>
 """
-                    commands_html += "</section>"
+                    round_html += "</section>"
+                if is_previous:
+                    history_html.append(round_html)
+                    history_count += len(round_commands)
+                    history_open = history_open or any(command.status != "executed" for command in round_commands)
+                else:
+                    commands_html += round_html
+            if history_count:
+                commands_html += (
+                    f'<details id="command-history"{" open" if history_open else ""}>'
+                    f'<summary>Previous commands ({history_count})</summary>'
+                    + "".join(history_html) + "</details>"
+                )
             commands_html += "</div>"
 
         approved_html = ""
@@ -804,14 +822,16 @@ Its contents will stay out of this follow-up unless you approve.
         const page = await fetch("/session?id=" + encodeURIComponent(sessionId), {{cache: "no-store"}});
         if (!page.ok) throw new Error("Could not refresh command results (" + page.status + ").");
         const updated = new DOMParser().parseFromString(await page.text(), "text/html");
-        const preview = document.querySelector("#prompt-panel details");
-        const wasOpen = preview && preview.open;
+        const disclosures = ["#prompt-panel details", "#command-history"];
+        const openStates = disclosures.map(selector => document.querySelector(selector)?.open);
         for (const id of ["commands-panel", "approved-commands", "next-step", "prompt-panel", "mcp-panel", "review-checkout"]) {{
           document.getElementById(id).innerHTML = updated.getElementById(id).innerHTML;
         }}
         initializePresetForms();
-        const newPreview = document.querySelector("#prompt-panel details");
-        if (newPreview && wasOpen) newPreview.open = true;
+        disclosures.forEach((selector, index) => {{
+          const details = document.querySelector(selector);
+          if (details && openStates[index] !== undefined) details.open = openStates[index];
+        }});
         document.getElementById("process-response").disabled = false;
         clearInterval(timer);
         timer = null;

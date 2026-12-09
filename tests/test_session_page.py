@@ -238,6 +238,7 @@ class SessionPageTests(unittest.TestCase):
         )
         page = self.page_for(session)
         self.assertIn("A command is running", page)
+        self.assertNotIn('<details id="command-history"', page)
         self.assertIn("Running (", page)
         self.assertIn("Output will appear when the command finishes", page)
         elements = PageElements()
@@ -291,6 +292,37 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("1 could not start", summary)
         session.pending_commands[-1].status = "interrupted"
         self.assertIn("1 outcome unknown", self.round_summary_for(session))
+
+    def test_previous_commands_collapse_when_no_longer_actionable(self) -> None:
+        result = {"exit_code": 0, "duration_seconds": 1, "stdout": "old output", "stderr": ""}
+        old = CommandProposal(id="old", command="old test", cwd=".", iteration_number=1,
+                              status="executed", result=result)
+        session = Session(
+            id="test", repo="repo",
+            iterations=[Iteration(number=1, response=""), Iteration(number=2, response="")],
+            pending_commands=[
+                old,
+                CommandProposal(id="legacy", command="legacy test", cwd=".",
+                                status="executed", result=result),
+                CommandProposal(id="current", command="current test", cwd=".", iteration_number=2),
+            ],
+        )
+        page = self.page_for(session)
+        before, history = page.split('<details id="command-history">', 1)
+        history, _ = history.split("</details>", 1)
+        self.assertIn('data-command-id="current"', before)
+        self.assertIn("<summary>Previous commands (2)</summary>", history)
+        self.assertIn("Round 1 (previous)", history)
+        self.assertIn("Earlier commands (round unknown)", history)
+        self.assertIn("old output", history)
+
+        for status in ("pending", "running", "interrupted"):
+            with self.subTest(status=status):
+                old.status = status
+                page = self.page_for(session)
+                self.assertIn('<details id="command-history" open>', page)
+                if status == "interrupted":
+                    self.assertIn('value="Approve and retry"', page)
 
     def test_reused_command_belongs_to_current_round(self) -> None:
         session = Session(

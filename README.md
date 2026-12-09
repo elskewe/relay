@@ -48,8 +48,6 @@ Relay does not commit or push on its own.
 Approved commands and tools run with your permissions and can read files that Relay's file requests would withhold.
 
 The folder picker opens on the computer running Relay and requires Python's `tkinter` and a graphical desktop.
-Manual path entry remains available.
-Commands saved before round tracking was introduced appear under **Earlier commands (round unknown)** rather than being assigned a guessed round.
 
 ### Review commits
 
