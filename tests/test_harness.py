@@ -33,6 +33,58 @@ class HarnessTests(unittest.TestCase):
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
 
+    def test_initial_structure_summarizes_all_files_and_nested_folders(self) -> None:
+        files = [f"src/deep/nested/file_{index:04}.py" for index in range(2100)]
+        files += ["src/config.JSON", "src/LICENSE", "tests/test_main.py", "README.md"]
+        session = self.harness.start(str(self.root), "Fix the bug")
+        git_files = subprocess.CompletedProcess([], 0, stdout="\0".join(files))
+        with patch("relay_harness.run_git", return_value=git_files):
+            session.prompt = self.harness.build_prompt(session)
+        self.harness.save(session)
+        structure = session.prompt.split("```text\n", 1)[1].split("\n```", 1)[0]
+        self.assertEqual(structure.splitlines(), [
+            "src/",
+            "src/deep/",
+            "src/deep/nested/ (2100 files: .py: 2100; 0 subfolders)",
+            "src/config.JSON",
+            "src/LICENSE",
+            "tests/",
+            "tests/test_main.py",
+            "README.md",
+        ])
+        self.assertNotIn(files[0], session.prompt)
+        self.assertLess(len(structure), 500)
+        self.assertIn("request_listing", session.prompt)
+        self.assertEqual(Harness(self.harness.state_dir).load(session.id).prompt, session.prompt)
+
+    def test_initial_structure_preserves_small_and_empty_repositories(self) -> None:
+        for files, dirs, expected in (
+            (["hello.txt"], [], "hello.txt"),
+            ([], [], "(empty repository)"),
+        ):
+            with self.subTest(files=files):
+                with patch("relay_harness.discover_repository", return_value=(files, dirs)):
+                    session = self.harness.start(str(self.root), "Fix the bug")
+                self.assertIn(f"```text\n{expected}\n```", session.prompt)
+                self.assertNotIn("Repository structure truncated", session.prompt)
+
+    def test_initial_structure_reports_entry_limit_truncation(self) -> None:
+        files = [f"file_{index:03}.txt" for index in range(100)]
+        files += ["aaa/small.py", "zzz/one.py", "zzz/nested/two.py"]
+        dirs = ["aaa/", "zzz/", "zzz/nested/"]
+        with patch("relay_harness.discover_repository", return_value=(files, dirs)):
+            session = self.harness.start(str(self.root), "Fix the bug")
+        structure = session.prompt.split("```text\n", 1)[1].split("\n```", 1)[0]
+        lines = structure.splitlines()
+        self.assertEqual(len(lines), 100)
+        self.assertEqual(lines[:2], [
+            "zzz/ (2 files: .py: 2; 1 subfolders)",
+            "aaa/ (1 files: .py: 1; 0 subfolders)",
+        ])
+        self.assertEqual(lines[2:], files[:98])
+        self.assertNotIn("file_099.txt", session.prompt)
+        self.assertIn("showing 100 of 102 top-level entries", session.prompt)
+
     def test_commit_review_uses_persisted_target_snapshot_and_rejects_mutations(self) -> None:
         def git(*args: str) -> str:
             return subprocess.run(["git", "-C", str(self.root), *args], check=True,

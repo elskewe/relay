@@ -3,6 +3,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -26,6 +28,7 @@ SEARCH_MAX_MATCHES = 50
 SEARCH_MAX_QUERY_LENGTH = 500
 SEARCH_MAX_LINE_LENGTH = 240
 REVIEW_MAX_DIFF_BYTES = 2_000_000
+STRUCTURE_MAX_ENTRIES = 100
 
 
 class RelayError(Exception):
@@ -191,7 +194,7 @@ def writable_repo_path(repo: Path, value: str) -> Path:
     return target
 
 
-def discover_repository(repo: Path, limit: int = 2000) -> tuple[list[str], list[str]]:
+def discover_repository(repo: Path, limit: int | None = 2000) -> tuple[list[str], list[str]]:
     output = run_git(
         repo,
         "ls-files",
@@ -208,9 +211,81 @@ def discover_repository(repo: Path, limit: int = 2000) -> tuple[list[str], list[
             directories.add("/".join(parts[:index]) + "/")
     names = sorted(set(names), key=str.lower)
     dirs = sorted(directories, key=str.lower)
-    if len(names) > limit:
+    if limit is not None and len(names) > limit:
         names = names[:limit]
     return names, dirs
+
+
+def repository_overview(repo: Path, max_entries: int = STRUCTURE_MAX_ENTRIES) -> tuple[list[str], int]:
+    """Return overview lines and the total number of top-level entries."""
+    files, dirs = discover_repository(repo, limit=None)
+    children: dict[str, set[str]] = {"": set()}
+    file_types: dict[str, Counter[str]] = {}
+    subfolders: Counter[str] = Counter()
+    for directory in dirs:
+        parts = directory.rstrip("/").split("/")
+        ancestors = ["/".join(parts[:index]) + "/" for index in range(1, len(parts))]
+        children.setdefault(ancestors[-1] if ancestors else "", set()).add(directory)
+        children.setdefault(directory, set())
+        file_types.setdefault(directory, Counter())
+        for ancestor in ancestors:
+            subfolders[ancestor] += 1
+    for name in files:
+        normalized = name.replace("\\", "/")
+        parts = normalized.split("/")
+        ancestors = ["/".join(parts[:index]) + "/" for index in range(1, len(parts))]
+        children.setdefault(ancestors[-1] if ancestors else "", set()).add(normalized)
+        extension = Path(normalized).suffix.lower() or "(no extension)"
+        for ancestor in ancestors:
+            file_types.setdefault(ancestor, Counter())[extension] += 1
+
+    def size(folder: str) -> int:
+        return sum(file_types[folder].values()) + subfolders[folder]
+
+    def rank(entry: str) -> tuple[bool, int, str]:
+        is_folder = entry.endswith("/")
+        return (not is_folder, -size(entry) if is_folder else 0, entry.casefold())
+
+    def describe(entry: str) -> str:
+        if not entry.endswith("/"):
+            return entry
+        types = file_types[entry]
+        breakdown = ", ".join(
+            f"{extension}: {number}"
+            for extension, number in sorted(types.items(), key=lambda item: (-item[1], item[0]))
+        )
+        summary = f"{entry} ({sum(types.values())} files"
+        if breakdown:
+            summary += f": {breakdown}"
+        return summary + f"; {subfolders[entry]} subfolders)"
+
+    top_level = sorted(children[""], key=rank)
+    shown = {"": top_level[:max_entries]}
+    budget = max_entries - len(shown[""])
+    # Expand the busiest folders first; folders whose children don't fit stay collapsed as summaries.
+    candidates = [(-size(entry), entry.casefold(), entry) for entry in shown[""] if entry.endswith("/")]
+    heapq.heapify(candidates)
+    while candidates and budget > 0:
+        _, _, folder = heapq.heappop(candidates)
+        entries = children[folder]
+        if not entries or len(entries) > budget:
+            continue
+        shown[folder] = sorted(entries, key=rank)
+        budget -= len(entries)
+        for entry in entries:
+            if entry.endswith("/"):
+                heapq.heappush(candidates, (-size(entry), entry.casefold(), entry))
+
+    lines: list[str] = []
+
+    def render(folder: str) -> None:
+        for entry in shown[folder]:
+            lines.append(entry if entry in shown else describe(entry))
+            if entry in shown:
+                render(entry)
+
+    render("")
+    return lines, len(top_level)
 
 
 def read_text_file(repo: Path, value: str, max_bytes: int = 2_000_000) -> str:
@@ -1129,9 +1204,12 @@ class Harness:
             return "\n".join(context_parts)
 
         repo = Path(session.repo)
-        files, dirs = discover_repository(repo)
-        tree_items = dirs + files
-        tree = "\n".join(tree_items[:2000]) if tree_items else "(empty repository)"
+        tree_items, top_level_count = repository_overview(repo)
+        tree = "\n".join(tree_items) if tree_items else "(empty repository)"
+        structure_notice = (
+            f"Repository structure truncated: showing {STRUCTURE_MAX_ENTRIES} of {top_level_count} top-level entries."
+            if top_level_count > STRUCTURE_MAX_ENTRIES else ""
+        )
         action_registry = self.action_registry()
         mcp_connected = any(server.status == "connected" for server in session.mcp_servers)
 
@@ -1144,9 +1222,13 @@ class Harness:
             session.task or "(No task provided)",
             "",
             "## Repository structure",
+            f"Overview of up to {STRUCTURE_MAX_ENTRIES} entries, busiest folders first and expanded where space permits. "
+            "Collapsed folders show recursive file counts by type and subfolder counts instead of their contents. "
+            "Use request_listing to explore and request_files for relevant contents.",
             "```text",
             tree,
             "```",
+            *([structure_notice] if structure_notice else []),
             "",
             "## Required response format",
             "Return actions in a single ```json fenced block containing one JSON object or an array of action objects.",
