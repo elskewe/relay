@@ -149,9 +149,14 @@ Follow the [MathWorks licensing and usage requirements](https://github.com/matla
 
 ### MCP behavior and limitations
 
-MCP servers run with your permissions. Approval is required for every tool call, but it does not sandbox the server: tools can affect files, run commands, or use the network outside the repository. Relay cannot preview or roll back those effects. A timeout may leave the result unknown; Relay does not retry automatically.
+MCP servers run with your permissions.
+Approval is required for every tool call, but it does not sandbox the server: tools can affect files, run commands, or use the network outside the repository.
+Relay cannot preview or roll back those effects.
+A timeout may leave the result unknown; Relay does not retry automatically.
 
-Only local stdio transport and tools are supported. Remote HTTP servers, resources, prompts, server-requested LLM sampling, and external JSON schema references are not implemented. Browser requests from other origins are rejected, including server startup and tool approval requests.
+Only local stdio transport and tools are supported.
+Remote HTTP servers, resources, prompts, server-requested LLM sampling, and external JSON schema references are not implemented.
+Browser requests from other origins are rejected, including server startup and tool approval requests.
 
 ## Tests
 
