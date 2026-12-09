@@ -145,6 +145,33 @@ These settings cannot be overridden through the extra arguments field.
 MATLAB starts lazily on the first tool call by default.
 Follow the [MathWorks licensing and usage requirements](https://github.com/matlab/matlab-mcp-server#licensing-and-usage): the server must not be shared by multiple users.
 
+### Simulink Agentic Toolkit setup
+
+The [Simulink Agentic Toolkit](https://github.com/matlab/simulink-agentic-toolkit) adds dedicated tools for reading, editing, checking, and simulating Simulink models to the MATLAB MCP server.
+It requires MATLAB R2023a or later, Simulink, and an appropriate license.
+
+1. Download the Windows [Agentic Toolkit Installer](https://github.com/matlab/agentic-toolkit-installer/releases/latest) and run it in PowerShell, replacing the example MATLAB path with your installation:
+
+   ```powershell
+   .\agentic-toolkit-installer.exe install --skip-configure --matlab-root "C:\Program Files\MATLAB\R2026a"
+   .\agentic-toolkit-installer.exe status
+   ```
+
+   Note the `Storage:` path reported by `status`. The installer installs the toolkit and MATLAB MCP server; `--skip-configure` avoids configuring a separate coding agent.
+2. In Relay, set up a local server with the **MATLAB** preset. Set **Executable** to `bin\matlab-mcp-server.exe` under the reported storage folder.
+3. Add the toolkit extension and MATLAB installation to **Extra arguments** as a TOML array. Replace the example paths with your actual storage and MATLAB paths; use absolute paths rather than `%APPDATA%`:
+
+   ```toml
+   ['--matlab-root=C:\Program Files\MATLAB\R2026a', '--extension-file=C:\Users\YOURNAME\AppData\Roaming\MathWorks\Agentic Toolkits\v1\toolkits\simulink-agentic-toolkit\tools\tools.json']
+   ```
+
+   Relay's MATLAB preset still adds its telemetry and working-folder arguments.
+4. Approve the connection. The updated prompt should list tools such as `model_overview`, `model_read`, and `model_edit`. To verify, run `satk_doctor` in MATLAB and ask the chatbot to describe a model using `model_overview` before requesting edits.
+
+The toolkit's agent skills are separate from its MCP tools; Relay passes available tool descriptions to the chatbot but does not automatically load those skills.
+See the [toolkit manual setup guide](https://github.com/matlab/simulink-agentic-toolkit/blob/main/Manual-Coding-Agent-Setup.md) for installing skills and further configuration.
+As with other MCP calls, approval does not sandbox model changes or make them reversible; see [MCP behavior and limitations](#mcp-behavior-and-limitations).
+
 ### MCP behavior and limitations
 
 MCP servers run with your permissions.
