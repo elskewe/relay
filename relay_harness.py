@@ -21,7 +21,6 @@ from typing import Any, Callable, Iterable
 
 from local_mcp import LocalMCP, MCPError, ServerConfig, server_config, validate_arguments
 
-SEARCH_MAX_FILES = 2000
 SEARCH_MAX_FILE_BYTES = 2_000_000
 SEARCH_MAX_TOTAL_BYTES = 20_000_000
 SEARCH_MAX_MATCHES = 50
@@ -359,8 +358,7 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
         name for name in (name.replace("\\", "/") for name in discover_repository(repo)[0])
         if name.startswith(prefix) and (not pattern or fnmatch.fnmatchcase(name, pattern))
     ]
-    truncated = len(files) > SEARCH_MAX_FILES
-    files = files[:SEARCH_MAX_FILES]
+    truncated = False
     query_folded = query.casefold()
     matches: list[str] = []
     skipped: list[str] = []
@@ -419,7 +417,7 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     report.extend(matches or ["(no matches)"])
     report.append(f"Scanned {scanned} file(s), {total_bytes} bytes.")
     if truncated:
-        report.append("Search was truncated by its file, byte, or match limit.")
+        report.append("Search was truncated by its byte or match limit.")
     if skipped:
         report.append(f"Skipped file(s): {'; '.join(skipped)}")
         if skipped_count > len(skipped):
