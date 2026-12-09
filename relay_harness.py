@@ -216,76 +216,89 @@ def discover_repository(repo: Path, limit: int | None = 2000) -> tuple[list[str]
     return names, dirs
 
 
-def repository_overview(repo: Path, max_entries: int = STRUCTURE_MAX_ENTRIES) -> tuple[list[str], int]:
-    """Return overview lines and the total number of top-level entries."""
-    files, dirs = discover_repository(repo, limit=None)
-    children: dict[str, set[str]] = {"": set()}
-    file_types: dict[str, Counter[str]] = {}
-    subfolders: Counter[str] = Counter()
-    for directory in dirs:
-        parts = directory.rstrip("/").split("/")
+@dataclass
+class RepositoryTree:
+    """Folders end with "/"; the repository root is ""."""
+
+    children: dict[str, set[str]] = field(default_factory=lambda: {"": set()})
+    file_types: dict[str, Counter[str]] = field(default_factory=dict)
+    subfolders: Counter[str] = field(default_factory=Counter)
+
+    @classmethod
+    def from_paths(cls, files: Iterable[str], dirs: Iterable[str]) -> RepositoryTree:
+        tree = cls()
+        for directory in dirs:
+            tree.children.setdefault(directory, set())
+            tree.file_types.setdefault(directory, Counter())
+            for ancestor in tree._add(directory):
+                tree.subfolders[ancestor] += 1
+        for name in files:
+            normalized = name.replace("\\", "/")
+            extension = Path(normalized).suffix.lower() or "(no extension)"
+            for ancestor in tree._add(normalized):
+                tree.file_types.setdefault(ancestor, Counter())[extension] += 1
+        return tree
+
+    def _add(self, path: str) -> list[str]:
+        parts = path.rstrip("/").split("/")
         ancestors = ["/".join(parts[:index]) + "/" for index in range(1, len(parts))]
-        children.setdefault(ancestors[-1] if ancestors else "", set()).add(directory)
-        children.setdefault(directory, set())
-        file_types.setdefault(directory, Counter())
-        for ancestor in ancestors:
-            subfolders[ancestor] += 1
-    for name in files:
-        normalized = name.replace("\\", "/")
-        parts = normalized.split("/")
-        ancestors = ["/".join(parts[:index]) + "/" for index in range(1, len(parts))]
-        children.setdefault(ancestors[-1] if ancestors else "", set()).add(normalized)
-        extension = Path(normalized).suffix.lower() or "(no extension)"
-        for ancestor in ancestors:
-            file_types.setdefault(ancestor, Counter())[extension] += 1
+        self.children.setdefault(ancestors[-1] if ancestors else "", set()).add(path)
+        return ancestors
 
-    def size(folder: str) -> int:
-        return sum(file_types[folder].values()) + subfolders[folder]
+    def size(self, folder: str) -> int:
+        return sum(self.file_types[folder].values()) + self.subfolders[folder]
 
-    def rank(entry: str) -> tuple[bool, int, str]:
-        is_folder = entry.endswith("/")
-        return (not is_folder, -size(entry) if is_folder else 0, entry.casefold())
+    def sorted_children(self, folder: str) -> list[str]:
+        def rank(entry: str) -> tuple[bool, int, str]:
+            is_folder = entry.endswith("/")
+            return (not is_folder, -self.size(entry) if is_folder else 0, entry.casefold())
 
-    def describe(entry: str) -> str:
-        if not entry.endswith("/"):
-            return entry
-        types = file_types[entry]
+        return sorted(self.children[folder], key=rank)
+
+    def summary(self, folder: str) -> str:
+        types = self.file_types[folder]
         breakdown = ", ".join(
             f"{extension}: {number}"
             for extension, number in sorted(types.items(), key=lambda item: (-item[1], item[0]))
         )
-        summary = f"{entry} ({sum(types.values())} files"
+        text = f"{folder} ({sum(types.values())} files"
         if breakdown:
-            summary += f": {breakdown}"
-        return summary + f"; {subfolders[entry]} subfolders)"
+            text += f": {breakdown}"
+        return text + f"; {self.subfolders[folder]} subfolders)"
 
-    top_level = sorted(children[""], key=rank)
-    shown = {"": top_level[:max_entries]}
-    budget = max_entries - len(shown[""])
-    # Expand the busiest folders first; folders whose children don't fit stay collapsed as summaries.
-    candidates = [(-size(entry), entry.casefold(), entry) for entry in shown[""] if entry.endswith("/")]
-    heapq.heapify(candidates)
-    while candidates and budget > 0:
-        _, _, folder = heapq.heappop(candidates)
-        entries = children[folder]
-        if not entries or len(entries) > budget:
-            continue
-        shown[folder] = sorted(entries, key=rank)
-        budget -= len(entries)
+
+def repository_overview(repo: Path, max_entries: int = STRUCTURE_MAX_ENTRIES) -> tuple[list[str], int]:
+    """Return overview lines and the total number of top-level entries."""
+    tree = RepositoryTree.from_paths(*discover_repository(repo, limit=None))
+    top_level = tree.sorted_children("")
+    expanded = {"": top_level[:max_entries]}
+    budget = max_entries - len(expanded[""])
+
+    def push(candidates: list[tuple[int, str, str]], entries: Iterable[str]) -> None:
         for entry in entries:
             if entry.endswith("/"):
-                heapq.heappush(candidates, (-size(entry), entry.casefold(), entry))
+                heapq.heappush(candidates, (-tree.size(entry), entry.casefold(), entry))
 
-    lines: list[str] = []
+    # Expand the busiest folders first; folders whose children don't fit stay collapsed as summaries.
+    candidates: list[tuple[int, str, str]] = []
+    push(candidates, expanded[""])
+    while candidates and budget > 0:
+        _, _, folder = heapq.heappop(candidates)
+        if tree.children[folder] and len(tree.children[folder]) <= budget:
+            entries = tree.sorted_children(folder)
+            expanded[folder] = entries
+            budget -= len(entries)
+            push(candidates, entries)
 
-    def render(folder: str) -> None:
-        for entry in shown[folder]:
-            lines.append(entry if entry in shown else describe(entry))
-            if entry in shown:
-                render(entry)
+    def render(folder: str) -> Iterable[str]:
+        for entry in expanded[folder]:
+            if entry in expanded:
+                yield entry
+                yield from render(entry)
+            else:
+                yield tree.summary(entry) if entry.endswith("/") else entry
 
-    render("")
-    return lines, len(top_level)
+    return list(render("")), len(top_level)
 
 
 def read_text_file(repo: Path, value: str, max_bytes: int = 2_000_000) -> str:
