@@ -363,6 +363,15 @@ class HarnessTests(unittest.TestCase):
             self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
         self.assertFalse((self.root / "new.txt").exists())
 
+    def test_listing_includes_files_beyond_discovery_limit(self) -> None:
+        files = [f"a/file_{index:04}.txt" for index in range(2100)] + ["z/late.txt"]
+        (self.root / "z").mkdir()
+        session = self.harness.start(str(self.root), "Inspect files")
+        git_files = subprocess.CompletedProcess([], 0, stdout="\0".join(files))
+        with patch("relay_harness.run_git", return_value=git_files):
+            self.harness.process_response(session, '{"action":"request_listing","path":"z"}')
+        self.assertIn("### Requested listing: z\n```\nlate.txt\n```", session.prompt)
+
     def test_requested_files_and_listings_are_in_persisted_prompt(self) -> None:
         content = "A" * 13000 + "\n```\nend\n"
         (self.root / "hello.txt").write_text(content, encoding="utf-8")

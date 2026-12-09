@@ -194,7 +194,7 @@ def writable_repo_path(repo: Path, value: str) -> Path:
     return target
 
 
-def discover_repository(repo: Path, limit: int | None = 2000) -> tuple[list[str], list[str]]:
+def discover_repository(repo: Path, limit: int | None = None) -> tuple[list[str], list[str]]:
     output = run_git(
         repo,
         "ls-files",
@@ -269,7 +269,7 @@ class RepositoryTree:
 
 def repository_overview(repo: Path, max_entries: int = STRUCTURE_MAX_ENTRIES) -> tuple[list[str], int]:
     """Return overview lines and the total number of top-level entries."""
-    tree = RepositoryTree.from_paths(*discover_repository(repo, limit=None))
+    tree = RepositoryTree.from_paths(*discover_repository(repo))
     top_level = tree.sorted_children("")
     expanded = {"": top_level[:max_entries]}
     budget = max_entries - len(expanded[""])
