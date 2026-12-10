@@ -29,6 +29,10 @@ SEARCH_MAX_LINE_LENGTH = 240
 REVIEW_MAX_DIFF_BYTES = 2_000_000
 STRUCTURE_MAX_ENTRIES = 100
 LISTING_MAX_ENTRIES = 1000
+MCP_SUMMARY_MAX_LENGTH = 160
+SUMMARY_ABBREVIATIONS = frozenset({
+    "e.g", "i.e", "etc", "vs", "cf", "approx", "incl", "esp", "resp", "fig", "no", "dr", "mr", "mrs", "ms", "st",
+})
 
 
 class RelayError(Exception):
@@ -520,6 +524,30 @@ def extract_actions(text: str) -> list[dict[str, Any]]:
     return actions
 
 
+def tool_summary(description: str, max_length: int = MCP_SUMMARY_MAX_LENGTH) -> str:
+    # Some servers ship multi-paragraph manuals as descriptions; the full text is
+    # still available through request_mcp_tools, so the catalog only needs a hint.
+    text = " ".join(description.split())
+    summary = text
+    for boundary in re.finditer(r"[.!?](?=\s|$)", text):
+        if boundary.group(0) == "." and not is_sentence_period(text, boundary.start()):
+            continue
+        summary = text[:boundary.end()]
+        break
+    if len(summary) > max_length:
+        summary = summary[:max_length - 1].rstrip() + "…"
+    return summary
+
+
+def is_sentence_period(text: str, index: int) -> bool:
+    word = text[:index].rsplit(" ", 1)[-1].lstrip("([\"'`").lower()
+    # Single letters are usually initials or the tail of "e.g"-style abbreviations.
+    if len(word) <= 1 or word in SUMMARY_ABBREVIATIONS:
+        return False
+    following = text[index + 1:].lstrip()
+    return not following or not following[0].islower()
+
+
 def fenced_text(content: str, language: str = "") -> str:
     longest_run = max((len(run) for run in re.findall(r"`+", content)), default=0)
     fence = "`" * max(3, longest_run + 1)
@@ -921,12 +949,16 @@ class Harness:
         return config
 
     def mcp_catalog(self, config: ServerConfig) -> str:
-        catalog = [{"name": tool["name"], "description": tool.get("description", "")} for tool in config.tools]
+        catalog = "\n".join(
+            f"- `{tool['name']}`" + (f": {summary}" if (summary := tool_summary(tool.get("description") or "")) else "")
+            for tool in config.tools
+        )
         action_registry = self.action_registry()
         return (
             f"### Local MCP server: {config.name}\n"
-            + fenced_text(json.dumps(catalog, ensure_ascii=False, indent=2), "json")
+            + (catalog or "(no tools)")
             + "\n"
+            + "Descriptions are abbreviated; requested schemas include the full description.\n"
             + action_registry["request_mcp_tools"].render_prompt(server=config.name)
             + "\n"
             + action_registry["call_mcp_tool"].render_prompt(server=config.name)

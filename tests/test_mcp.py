@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from local_mcp import MCPError, server_config
-from relay_harness import Harness, RelayError
+from relay_harness import Harness, RelayError, tool_summary
 
 
 HAS_MCP = importlib.util.find_spec("mcp") is not None and importlib.util.find_spec("jsonschema") is not None
@@ -109,6 +109,39 @@ class ConfigTests(unittest.TestCase):
             harness = Harness(root / "state", settings)
             with self.assertRaisesRegex(RelayError, "Could not read saved MCP servers"):
                 harness.saved_mcp_servers()
+
+    def test_catalog_abbreviates_descriptions_but_schema_keeps_them(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            harness = Harness(root / "state")
+            session = harness.start(str(root), "Catalog")
+            details = "Lengthy manual text. " * 50
+            tools = [
+                {"name": "build", "description": "Build the model.\n\n" + details, "inputSchema": {"type": "object"}},
+                {"name": "sim", "description": "x" * 500, "inputSchema": {"type": "object"}},
+            ]
+            with patch("relay_harness.LocalMCP") as client:
+                client.return_value.tools.return_value = tools
+                harness.connect_mcp(session, "simulink", "server.exe", [])
+                self.assertIn("- `build`: Build the model.\n", session.prompt)
+                self.assertIn("- `sim`: " + "x" * 159 + "…\n", session.prompt)
+                self.assertNotIn("Lengthy manual text", session.prompt)
+                harness.process_response(session, json.dumps({
+                    "action": "request_mcp_tools", "server": "simulink", "tools": ["build"],
+                }))
+                self.assertIn("Lengthy manual text", session.prompt)
+                harness.close()
+
+    def test_summary_does_not_stop_at_abbreviations(self) -> None:
+        self.assertEqual(
+            tool_summary("E.g. Simulink models can be edited, i.e. blocks are added. Details follow."),
+            "E.g. Simulink models can be edited, i.e. blocks are added.",
+        )
+        self.assertEqual(
+            tool_summary("Runs sims, logs signals etc. and saves results! More text."),
+            "Runs sims, logs signals etc. and saves results!",
+        )
 
 
 @unittest.skipUnless(HAS_MCP, "Install requirements-mcp.txt to run MCP integration tests")

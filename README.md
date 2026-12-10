@@ -98,7 +98,8 @@ In a session, expand **Local MCP servers > Set up a local server**:
    Extra arguments are a TOML array of strings, not a shell command.
 3. Review the settings and click **Approve server startup and connect**.
 4. Copy the updated initial prompt or follow-up into the chatbot.
-   It contains the tool names/descriptions and explains how to request schemas.
+   It contains the tool names with abbreviated descriptions (first sentence, up to 160 characters) and explains how to request schemas,
+   which include the full descriptions.
 
 Relay saves these settings in `mcp-servers.toml` under `%APPDATA%\Relay` on Windows or the user configuration directory on other platforms.
 If `RELAY_STATE_DIR` is set, the settings are saved there instead.
