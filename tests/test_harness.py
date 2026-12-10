@@ -50,6 +50,36 @@ class HarnessTests(unittest.TestCase):
             self.harness.start(str(self.root / "missing"), "Invalid")
         self.assertEqual(self.harness.recent_repositories(), [session.repo])
 
+    def test_folder_outside_git_raises_relay_error_with_git_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                ["git", "-C", folder, "rev-parse", "--is-inside-work-tree"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            diagnostic = result.stderr.strip()
+            self.assertTrue(diagnostic)
+            for start, args in (
+                (self.harness.start, ("Task",)),
+                (self.harness.start_review, ("abcd", "efab")),
+            ):
+                with self.subTest(start=start.__name__):
+                    with self.assertRaises(RelayError) as error:
+                        start(folder, *args)
+                    message = str(error.exception)
+                    self.assertNotEqual(message, diagnostic)
+                    self.assertIn(diagnostic, message)
+
+    def test_repository_check_preserves_unrecognized_git_diagnostic(self) -> None:
+        diagnostic = "An unrecognized Git diagnostic"
+        result = subprocess.CompletedProcess([], 128, stdout="", stderr=diagnostic)
+        with patch("relay_harness.subprocess.run", return_value=result):
+            with self.assertRaises(RelayError) as error:
+                self.harness.start(str(self.root), "Task")
+        message = str(error.exception)
+        self.assertNotEqual(message, diagnostic)
+        self.assertIn(diagnostic, message)
+
     def test_malformed_repository_history_is_reported(self) -> None:
         history = self.harness.state_dir / "repository-history.json"
         for content in ('{', '{}', '["valid", 42]'):

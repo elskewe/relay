@@ -58,7 +58,17 @@ def validate_repo(repo_value: str) -> Path:
     repo = Path(repo_value).expanduser().resolve()
     if not repo.exists() or not repo.is_dir():
         raise RelayError("Repository path does not exist or is not a directory.")
-    if run_git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+    result = run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
+    if result.returncode != 0:
+        message = (
+            "Git couldn't verify this folder as a working checkout.\n"
+            "Choose a folder inside an existing Git checkout."
+        )
+        diagnostic = result.stderr.strip()
+        if diagnostic:
+            message += f"\n\nGit reported:\n{diagnostic}"
+        raise RelayError(message)
+    if result.stdout.strip() != "true":
         raise RelayError("Choose a Git working directory, not the Git metadata directory.")
     return repo
 
