@@ -9,7 +9,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, call, patch
 
-import app
+from _app_test_support import app
 from relay_harness import RelayError, Session
 
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None

@@ -37,6 +37,10 @@ def main() -> None:
             name = message["params"]["name"]
             if name == "crash":
                 return
+            call_log = os.environ.get("RELAY_TEST_MCP_CALL_LOG")
+            if call_log:
+                with open(call_log, "a", encoding="utf-8") as output:
+                    output.write(name + "\n")
             if name == "slow":
                 time.sleep(3)
             print(json.dumps({"jsonrpc": "2.0", "id": "roots", "method": "roots/list"}), flush=True)

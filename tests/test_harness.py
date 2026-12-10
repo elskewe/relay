@@ -11,7 +11,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from relay_harness import LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, safe_repo_path
+from _git_test_support import isolate_git_from_user_config
+
+from relay_harness import (
+    LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, safe_repo_path, tool_summary,
+)
+
+
+def setUpModule() -> None:
+    isolate_git_from_user_config()
 
 
 class HarnessTests(unittest.TestCase):
@@ -19,8 +27,6 @@ class HarnessTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(["git", "-C", str(self.root), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(self.root), "config", "user.name", "Test"], check=True)
         (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.root), "commit", "-m", "initial", "-q"], check=True)
@@ -91,6 +97,16 @@ class HarnessTests(unittest.TestCase):
     def test_extract_actions_from_fence(self) -> None:
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")
+
+    def test_tool_summary_does_not_stop_at_abbreviations(self) -> None:
+        self.assertEqual(
+            tool_summary("E.g. Simulink models can be edited, i.e. blocks are added. Details follow."),
+            "E.g. Simulink models can be edited, i.e. blocks are added.",
+        )
+        self.assertEqual(
+            tool_summary("Runs sims, logs signals etc. and saves results! More text."),
+            "Runs sims, logs signals etc. and saves results!",
+        )
 
     def test_initial_structure_summarizes_all_files_and_nested_folders(self) -> None:
         files = [f"src/deep/nested/file_{index:04}.py" for index in range(2100)]
@@ -217,12 +233,27 @@ class HarnessTests(unittest.TestCase):
         session = self.harness.start_review(str(self.root), target, target)
         tool = {"name": "inspect", "description": "Inspect checkout",
                 "inputSchema": {"type": "object"}}
-        with patch("relay_harness.LocalMCP") as client, patch("relay_harness.validate_arguments") as validate:
-            client.return_value.tools.return_value = [tool]
-            client.return_value.call.return_value = {"content": [{"type": "text", "text": "observed"}]}
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class FakeTransport:
+            def __init__(self, *_: object) -> None:
+                pass
+
+            def tools(self) -> list[dict[str, object]]:
+                return [tool]
+
+            def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+                calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "observed"}]}
+
+            def close(self) -> None:
+                pass
+
+        with patch("relay_harness.LocalMCP", FakeTransport):
             self.harness.connect_mcp(session, "test", sys.executable, [])
-            self.assertIn("inspect", session.prompt)
-            self.assertIn("call_mcp_tool", session.prompt)
+        self.assertIn("inspect", session.prompt)
+        self.assertIn("call_mcp_tool", session.prompt)
+        with patch("relay_harness.validate_arguments") as validate:
             self.harness.process_response(session, json.dumps({
                 "action": "request_mcp_tools", "server": "test", "tools": ["inspect"],
             }))
@@ -232,14 +263,14 @@ class HarnessTests(unittest.TestCase):
             }))
             proposal = session.pending_commands[0]
             self.assertEqual(proposal.status, "pending")
-            client.return_value.call.assert_not_called()
+            self.assertEqual(calls, [])
             result = self.harness.execute_command(session, proposal.id)
             validate.assert_called()
-            client.return_value.call.assert_called_once_with("inspect", {})
-            self.assertIn("review_checkout", result)
-            self.assertIn("observed", session.prompt)
-            self.assertIn(result["review_checkout"], session.prompt)
-            self.harness.close()
+        self.assertEqual(calls, [("inspect", {})])
+        self.assertIn("review_checkout", result)
+        self.assertIn("observed", session.prompt)
+        self.assertIn(result["review_checkout"], session.prompt)
+        self.harness.close()
 
     def test_commit_review_rejects_invalid_ids_and_non_text_files(self) -> None:
         for value in ("", "HEAD", "--help", "deadbeef"):
@@ -721,11 +752,12 @@ class HarnessTests(unittest.TestCase):
         (self.root / "sub").write_text("not a directory")
         with self.assertRaises(OSError):
             self.harness.apply_pending_changes(session, [change.id for change in session.pending_changes])
-        reloaded = Harness(self.harness.state_dir).load(session.id)
+        restarted = Harness(self.harness.state_dir)
+        reloaded = restarted.load(session.id)
         self.assertEqual(reloaded.modified_files, ["hello.txt"])
         self.assertEqual([change.path for change in reloaded.pending_changes], ["sub/file"])
-        self.assertEqual(bytes.fromhex(reloaded.snapshots["hello.txt"]["bytes"]).splitlines(), [b"hello"])
-
+        restarted.rollback(reloaded)
+        self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
 
     def test_delete_file_apply_and_rollback(self) -> None:
         session = self.harness.start(str(self.root), "Delete hello")
@@ -781,6 +813,11 @@ class HarnessTests(unittest.TestCase):
                     source = self.root / "binary.dat"
                     destination = self.root / "moved.dat"
                     source.write_bytes(content)
+                    subprocess.run(["git", "-C", str(self.root), "add", "binary.dat"], check=True)
+                    subprocess.run(
+                        ["git", "-C", str(self.root), "commit", "-qm", "add binary fixture"],
+                        check=True,
+                    )
                     session = self.harness.start(str(self.root), "Operate on binary file")
                     proposal = {"action": action, "path": "binary.dat"}
                     if action == "move_file":

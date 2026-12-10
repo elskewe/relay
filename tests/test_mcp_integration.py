@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,25 +10,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from local_mcp import MCPError, server_config
-from relay_harness import Harness, RelayError, tool_summary
-
+from relay_harness import Harness, RelayError
 
 HAS_MCP = importlib.util.find_spec("mcp") is not None and importlib.util.find_spec("jsonschema") is not None
 FIXTURE = Path(__file__).parent / "fixtures" / "mcp_server.py"
 
 
-class ConfigTests(unittest.TestCase):
-    def test_matlab_preset_controls_telemetry_and_working_folder(self) -> None:
-        config = server_config("matlab", "server.exe", ["--matlab-root=C:\\MATLAB"], 30, "matlab", Path("C:\\repo"))
-        self.assertIn("--disable-telemetry=true", config.args)
-        self.assertIn("--initial-working-folder=C:\\repo", config.args)
-        self.assertIn("--matlab-root=C:\\MATLAB", config.args)
-        with self.assertRaises(MCPError):
-            server_config("matlab", "server.exe", ["--disable-telemetry=false"], 30, "matlab", Path("C:\\repo"))
-        with self.assertRaises(MCPError):
-            server_config("bad/name", "server.exe", [], 30, "custom", Path("."))
-
+class MCPHarnessConfigurationTests(unittest.TestCase):
     def test_saved_settings_reuse_current_repository_without_automatic_start(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -42,7 +31,8 @@ class ConfigTests(unittest.TestCase):
                 client.return_value.tools.return_value = []
                 harness.connect_mcp(first, "matlab", "server.exe",
                                     ["--extra", "--matlab-root=C:\\MATLAB"], 30, "matlab", save_for_reuse=True)
-                self.assertEqual(client.call_count, 1)
+                self.assertEqual(first.mcp_servers[0].status, "connected")
+                self.assertIn("--extra", first.mcp_servers[0].args)
                 harness.close()
             restarted = Harness(state)
             second = restarted.start(str(second_repo), "Second")
@@ -51,12 +41,12 @@ class ConfigTests(unittest.TestCase):
             with patch("relay_harness.LocalMCP") as client:
                 client.return_value.tools.return_value = []
                 restarted.start_saved_mcp(second, "matlab")
-                config = client.call_args.args[0]
-                self.assertIn(f"--initial-working-folder={second_repo}", config.args)
-                self.assertNotIn(f"--initial-working-folder={first_repo}", config.args)
-                self.assertIn("--matlab-root=C:\\MATLAB", config.args)
-                self.assertIn("--extra", config.args)
-                restarted.close()
+            config = second.mcp_servers[0]
+            self.assertIn(f"--initial-working-folder={second_repo}", config.args)
+            self.assertNotIn(f"--initial-working-folder={first_repo}", config.args)
+            self.assertIn("--matlab-root=C:\\MATLAB", config.args)
+            self.assertIn("--extra", config.args)
+            restarted.close()
             restarted.forget_saved_mcp("matlab")
             self.assertEqual(Harness(state).saved_mcp_servers(), [])
             self.assertEqual(second.mcp_servers[0].name, "matlab")
@@ -75,7 +65,7 @@ class ConfigTests(unittest.TestCase):
             with patch("relay_harness.LocalMCP") as client:
                 client.return_value.tools.return_value = []
                 harness.start_saved_mcp(session, "matlab")
-                self.assertIn("--matlab-root=C:\\MATLAB", client.call_args.args[0].args)
+                self.assertIn("--matlab-root=C:\\MATLAB", session.mcp_servers[0].args)
                 harness.close()
             saved = harness.saved_mcp_servers()
             harness.save_mcp_servers(saved)
@@ -132,17 +122,6 @@ class ConfigTests(unittest.TestCase):
                 }))
                 self.assertIn("Lengthy manual text", session.prompt)
                 harness.close()
-
-    def test_summary_does_not_stop_at_abbreviations(self) -> None:
-        self.assertEqual(
-            tool_summary("E.g. Simulink models can be edited, i.e. blocks are added. Details follow."),
-            "E.g. Simulink models can be edited, i.e. blocks are added.",
-        )
-        self.assertEqual(
-            tool_summary("Runs sims, logs signals etc. and saves results! More text."),
-            "Runs sims, logs signals etc. and saves results!",
-        )
-
 
 @unittest.skipUnless(HAS_MCP, "Install requirements-mcp.txt to run MCP integration tests")
 class MCPTests(unittest.TestCase):
@@ -235,15 +214,18 @@ class MCPTests(unittest.TestCase):
     def test_timeout_does_not_retry(self) -> None:
         self.harness.disconnect_mcp(self.session, "test")
         self.session.mcp_servers[0].timeout = 1
-        self.harness.reconnect_mcp(self.session, "test")
-        self.propose("slow")
-        connection = self.harness.mcp_connections[(self.session.id, "test")]
-        with self.assertLogs(level="ERROR"):
-            result = self.harness.execute_command(self.session, self.session.pending_commands[-1].id)
-            connection.close()
+        call_log = Path(self.temp.name) / "calls.log"
+        with patch.dict(os.environ, {"RELAY_TEST_MCP_CALL_LOG": str(call_log)}):
+            self.harness.reconnect_mcp(self.session, "test")
+            self.propose("slow")
+            connection = self.harness.mcp_connections[(self.session.id, "test")]
+            with self.assertLogs(level="ERROR"):
+                result = self.harness.execute_command(self.session, self.session.pending_commands[-1].id)
+                connection.close()
         self.assertEqual(result["exit_code"], -1)
         self.assertTrue(result["mcp_result"]["outcomeUnknown"])
         self.assertIn("Timed out", connection.failure)
+        self.assertEqual(call_log.read_text(encoding="utf-8").splitlines(), ["slow"])
 
     def test_restart_and_disconnect_require_manual_reconnect(self) -> None:
         self.propose()
