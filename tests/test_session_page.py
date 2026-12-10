@@ -78,6 +78,32 @@ class SessionPageTests(unittest.TestCase):
         elements.feed(self.page_for(session))
         return elements.round_summary
 
+    def test_new_session_uses_current_folder_instead_of_latest_or_app_folder(self) -> None:
+        session = Session(id="test", repo='C:\\Projects\\current & "quoted"')
+        session_page = self.page_for(session)
+        self.assertIn('href="/?session=test">New session</a>', session_page)
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "recent_repositories", return_value=["C:\\Projects\\latest"]):
+            with urllib.request.urlopen(self.url.replace("/session?id=test", "/?session=test")) as response:
+                page = response.read().decode()
+        elements = PageElements()
+        elements.feed(page)
+        for field in ("repo", "review-repo"):
+            self.assertEqual(elements.inputs[field]["value"], session.repo)
+        self.assertIn("C:\\Projects\\latest", page)
+        self.assertIn('value="C:\\Projects\\current &amp; &quot;quoted&quot;"', page)
+
+    def test_index_defaults_to_latest_folder_or_startup_directory(self) -> None:
+        for history, expected in (([], app.DEFAULT_REPO), (["C:\\Recent", "C:\\Older"], "C:\\Recent")):
+            with self.subTest(history=history), \
+                 patch.object(app.HARNESS, "recent_repositories", return_value=history):
+                with urllib.request.urlopen(self.url.replace("/session?id=test", "/")) as response:
+                    page = response.read().decode()
+                elements = PageElements()
+                elements.feed(page)
+                self.assertEqual(elements.inputs["repo"]["value"], expected)
+                self.assertEqual(elements.inputs["review-repo"]["value"], expected)
+
     def test_follow_up_is_summarized_and_preview_collapsed(self) -> None:
         session = Session(
             id="test", repo="repo",

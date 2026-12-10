@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock, call, patch
 
 import app
-from relay_harness import RelayError
+from relay_harness import RelayError, Session
 
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 if HAS_PLAYWRIGHT:
@@ -91,6 +91,43 @@ class FolderPickerTests(unittest.TestCase):
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(json.load(response)["path"], "")
             self.assertEqual(picker.call_count, 2)
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "Install requirements-test.txt for browser tests")
+    def test_recent_folders_update_both_forms_and_picker_start_path(self) -> None:
+        recent = "C:\\Projects\\recent & quoted"
+        older = "C:\\Projects\\older"
+        current = "C:\\Projects\\current"
+        session = Session(id="test", repo=current)
+        with patch.object(app.HARNESS, "recent_repositories", return_value=[recent, older]), \
+             patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[]), \
+             patch.object(app, "pick_directory", return_value="") as picker:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                try:
+                    page = browser.new_page()
+                    page.goto(self.url + "/session?id=test")
+                    page.get_by_role("link", name="New session", exact=True).click()
+                    repo = page.get_by_label("Repository path", exact=True)
+                    review_repo = page.get_by_label("Project folder for review")
+                    expect(repo).to_have_value(current)
+                    expect(review_repo).to_have_value(current)
+                    page.get_by_label("Recent folders", exact=True).select_option(recent)
+                    expect(repo).to_have_value(recent)
+                    page.get_by_role("button", name="Browse...", exact=True).click()
+                    expect(page.get_by_role("button", name="Browse...", exact=True)).to_be_enabled()
+                    picker.assert_called_once_with(recent)
+                    expect(repo).to_have_value(recent)
+                    page.get_by_label("Recent folders for review").select_option(older)
+                    expect(review_repo).to_have_value(older)
+                    repo.fill("C:\\Manual")
+                    expect(repo).to_have_value("C:\\Manual")
+                    page.reload()
+                    expect(repo).to_have_value(current)
+                    page.goto(self.url + "/")
+                    expect(repo).to_have_value(recent)
+                finally:
+                    browser.close()
 
     @unittest.skipUnless(HAS_PLAYWRIGHT, "Install requirements-test.txt for browser tests")
     def test_index_wires_picker_to_repository_field(self) -> None:

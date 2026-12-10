@@ -28,7 +28,7 @@ Set `RELAY_STATE_DIR` to use a different private directory; on Unix it must belo
 
 ## Workflow
 
-1. Enter a repository path or use **Browse...** to select a folder, then enter a coding task.
+1. Choose a repository from **Recent folders**, enter a path, or use **Browse...**, then enter a coding task.
 2. Use **Copy initial prompt** to send the task to the chatbot.
 3. Paste the chatbot response back into Relay.
 4. Relay handles file requests automatically but asks before including a Git-ignored file in the next message.

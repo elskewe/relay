@@ -29,6 +29,35 @@ class HarnessTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_repository_history_persists_and_moves_reused_folders_to_front(self) -> None:
+        other = self.root / "other repo"
+        subprocess.run(["git", "clone", "-q", "--local", str(self.root), str(other)], check=True)
+        commit = subprocess.run(
+            ["git", "-C", str(other), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.assertEqual(self.harness.recent_repositories(), [])
+        first = self.harness.start(str(self.root), "First")
+        second = self.harness.start_review(str(other), commit, commit)
+        self.assertEqual(second.repo, str(other.resolve()))
+        restarted = Harness(self.harness.state_dir)
+        self.assertEqual(restarted.recent_repositories(), [second.repo, first.repo])
+        restarted.start(str(self.root / "."), "Again")
+        self.assertEqual(Harness(self.harness.state_dir).recent_repositories(), [first.repo, second.repo])
+
+    def test_invalid_repository_does_not_change_history(self) -> None:
+        session = self.harness.start(str(self.root), "First")
+        with self.assertRaises(RelayError):
+            self.harness.start(str(self.root / "missing"), "Invalid")
+        self.assertEqual(self.harness.recent_repositories(), [session.repo])
+
+    def test_malformed_repository_history_is_reported(self) -> None:
+        history = self.harness.state_dir / "repository-history.json"
+        for content in ('{', '{}', '["valid", 42]'):
+            with self.subTest(content=content):
+                history.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(RelayError, "repository history"):
+                    self.harness.recent_repositories()
+
     def test_extract_actions_from_fence(self) -> None:
         actions = extract_actions('Analysis\n```json\n{"action":"request_files","paths":["hello.txt"]}\n```')
         self.assertEqual(actions[0]["action"], "request_files")

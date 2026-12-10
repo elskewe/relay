@@ -451,14 +451,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"path": path})
 
     def render_index(self) -> None:
+        try:
+            history = HARNESS.recent_repositories()
+            sid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("session", [""])[0]
+            repo = history[0] if history else DEFAULT_REPO
+            if sid:
+                repo = HARNESS.load(sid).repo
+        except (RelayError, OSError) as exc:
+            self.send_html(f'<div class="card error"><h2>Could not load folders</h2><pre>{h(exc)}</pre></div>',
+                           HTTPStatus.BAD_REQUEST)
+            return
+        history_options = '<option value="">Choose a recent folder...</option>' + "".join(
+            f'<option value="{e(folder)}">{h(folder)}</option>' for folder in history
+        )
         body = f"""
 <div class="card">
   <h1>Relay</h1>
   <p>Local LLM coding-agent harness. No API keys or external services are used.</p>
   <form method="post" action="/start">
+    <label for="recent-repo">Recent folders</label>
+    <select id="recent-repo" data-repo-input="repo" {"disabled" if not history else ""}>{history_options}</select>
+    <br><br>
     <label for="repo">Repository path</label>
     <div class="row path-row">
-      <input id="repo" name="repo" value="{e(DEFAULT_REPO)}" required>
+      <input id="repo" name="repo" value="{e(repo)}" required>
       <button id="browse" type="button">Browse...</button>
     </div>
     <p id="picker-error" class="error" role="alert"></p>
@@ -473,9 +489,12 @@ class Handler(BaseHTTPRequestHandler):
   <h2>Review commits</h2>
   <p>Compare two commit IDs. Approved commands and MCP tools may modify files.</p>
   <form method="post" action="/start-review">
+    <label for="recent-review-repo">Recent folders for review</label>
+    <select id="recent-review-repo" data-repo-input="review-repo" {"disabled" if not history else ""}>{history_options}</select>
+    <br><br>
     <label for="review-repo">Project folder for review</label>
     <div class="row path-row">
-      <input id="review-repo" name="repo" value="{e(DEFAULT_REPO)}" required>
+      <input id="review-repo" name="repo" value="{e(repo)}" required>
       <button id="review-browse" type="button" aria-label="Browse review repository">Browse...</button>
     </div>
     <p id="review-picker-error" class="error" role="alert"></p>
@@ -488,6 +507,12 @@ class Handler(BaseHTTPRequestHandler):
   </form>
 </div>
 <script>
+  document.querySelectorAll("select[data-repo-input]").forEach(select => {{
+    select.addEventListener("change", () => {{
+      if (select.value) document.getElementById(select.dataset.repoInput).value = select.value;
+      select.value = "";
+    }});
+  }});
   function setupPicker(buttonId, inputId, errorId) {{
     const browse = document.getElementById(buttonId);
     const repo = document.getElementById(inputId);
@@ -700,7 +725,7 @@ Its contents will stay out of this follow-up unless you approve.
 """ if session.prompt else ""
 
         body = f"""
-<div class="row"><h1>Relay session</h1><a href="/">New session</a></div>
+<div class="row"><h1>Relay session</h1><a href="/?session={e(urllib.parse.quote(session.id))}">New session</a></div>
 <div class="grid">
   <div>
     <div class="card">

@@ -704,6 +704,41 @@ class Harness:
         self.lock = threading.RLock()
         self.mcp_connections: dict[tuple[str, str], LocalMCP] = {}
 
+    def recent_repositories(self) -> list[str]:
+        with self.lock:
+            path = self.state_dir / "repository-history.json"
+            if path.is_symlink():
+                raise RelayError("Repository history must not be a symbolic link.")
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return []
+            except (ValueError, OSError) as exc:
+                raise RelayError(f"Could not read repository history: {exc}") from exc
+            if not isinstance(data, list) or any(
+                not isinstance(item, str) or not item.strip() or "\x00" in item for item in data
+            ):
+                raise RelayError("Invalid repository history: expected a list of folder paths.")
+            return data
+
+    def remember_repository(self, repo: str) -> None:
+        with self.lock:
+            history = [repo] + [
+                item for item in self.recent_repositories()
+                if os.path.normcase(item) != os.path.normcase(repo)
+            ]
+            path = self.state_dir / "repository-history.json"
+            temporary = path.with_suffix(f".{uuid.uuid4()}.tmp")
+            try:
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(history, output, ensure_ascii=False, indent=2)
+                os.replace(temporary, path)
+            except OSError as exc:
+                raise RelayError(f"Could not save repository history: {exc}") from exc
+            finally:
+                temporary.unlink(missing_ok=True)
+
     def close(self) -> None:
         failures = []
         for key, connection in list(self.mcp_connections.items()):
@@ -1088,6 +1123,7 @@ class Harness:
         self.save(session)
         session.prompt = self.build_prompt(session)
         self.save(session)
+        self.remember_repository(session.repo)
         return session
 
     def start_review(self, repo_value: str, base: str, target: str) -> Session:
@@ -1103,6 +1139,7 @@ class Harness:
                           review_target=target_id, review_diff=diff)
         session.prompt = self.build_prompt(session)
         self.save(session)
+        self.remember_repository(session.repo)
         return session
 
     def build_prompt(self, session: Session) -> str:
