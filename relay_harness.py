@@ -176,7 +176,7 @@ def safe_repo_path(repo: Path, value: str) -> Path:
     except ValueError as exc:
         raise RelayError(f"Path escapes the repository: {value}") from exc
     if any(part.casefold().rstrip(" ") == ".git" for part in relative.parts):
-        raise RelayError("Git metadata is not available through Relay file actions.")
+        raise RelayError("Git metadata is not available through file actions.")
     if os.name == "nt" and any(":" in part or part.endswith((".", " ")) or Path(part).is_reserved()
                                for part in relative.parts):
         raise RelayError(f"Unsupported Windows file path: {value}")
@@ -196,7 +196,7 @@ def git_ignored(repo: Path, target: Path) -> bool:
 def writable_repo_path(repo: Path, value: str) -> Path:
     target = safe_repo_path(repo, value)
     if git_ignored(repo, target):
-        raise RelayError(f"Relay does not modify Git-ignored files: {value}")
+        raise RelayError(f"Git-ignored files cannot be modified through file actions: {value}")
     return target
 
 
@@ -963,8 +963,6 @@ class Harness:
             + "\n"
             + action_registry["call_mcp_tool"].render_prompt(server=config.name)
             + "\n"
-            + "Every call requires user approval. Tool calls can modify files or execute code outside the repository; "
-            + "they are not sandboxed and Relay cannot preview or roll back those side effects."
         )
 
     def mcp_tool(self, session: Session, server: str, name: str) -> dict[str, Any]:
@@ -1077,7 +1075,7 @@ class Harness:
         for config in session.mcp_servers:
             if config.status != "disconnected":
                 config.status = "disconnected"
-                session.mcp_updates.append(f"MCP server {config.name} is disconnected after Relay restarted. Reconnect it manually.")
+                session.mcp_updates.append(f"MCP server {config.name} is disconnected after restart. Reconnect it manually.")
                 migrated = True
         action_registry = self.action_registry()
         for raw, iteration in zip(data.get("iterations", [])[-5:], session.iterations[-5:]):
@@ -1112,7 +1110,7 @@ class Harness:
             command.started_at = None
             if session.iterations:
                 session.iterations[-1].errors.append(
-                    f"Relay cannot confirm whether {command.command} is still running. Its outcome is unknown."
+                    f"Cannot confirm whether {command.command} is still running. Its outcome is unknown."
                 )
         migrated = migrated or bool(interrupted)
         if session.review_target and not session.iterations:
@@ -1258,7 +1256,7 @@ class Harness:
             if any(command.status == "running" for command in session.pending_commands):
                 context_parts.extend(["An approved command is still running; its results are not available yet.", ""])
             if any(command.status == "interrupted" for command in session.pending_commands):
-                context_parts.extend(["A command's outcome is unknown after Relay restarted; it may still be running.", ""])
+                context_parts.extend(["A command's outcome is unknown after restart; it may still be running.", ""])
             if session.review_target and context_parts:
                 context_parts[:0] = [
                     "Review update: file and listing requests use the target commit. "

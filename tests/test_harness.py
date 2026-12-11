@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from _git_test_support import isolate_git_from_user_config
 
+from local_mcp import ServerConfig
 from relay_harness import (
     LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, safe_repo_path, tool_summary,
 )
@@ -107,6 +108,14 @@ class HarnessTests(unittest.TestCase):
             tool_summary("Runs sims, logs signals etc. and saves results! More text."),
             "Runs sims, logs signals etc. and saves results!",
         )
+
+    def test_task_prompt_does_not_name_the_application(self) -> None:
+        session = self.harness.start(str(self.root), "Fix the bug")
+        self.assertNotIn("relay", session.prompt.casefold())
+
+    def test_mcp_catalog_does_not_name_the_application(self) -> None:
+        config = ServerConfig(name="test", command="test", args=[], status="connected")
+        self.assertNotIn("relay", self.harness.mcp_catalog(config).casefold())
 
     def test_initial_structure_summarizes_all_files_and_nested_folders(self) -> None:
         files = [f"src/deep/nested/file_{index:04}.py" for index in range(2100)]
@@ -459,6 +468,7 @@ class HarnessTests(unittest.TestCase):
         result = self.harness.process_response(session, json.dumps(
             {"action": "request_files", "paths": [".git/config", "private.txt", "hello.txt"]}))
         self.assertEqual([r["type"] for r in result], ["error", "withheld", "file"])
+        self.assertNotIn("relay", session.prompt.casefold())
         self.assertNotIn("only-visible-if-approved", self.harness.session_path(session.id).read_text())
         self.harness.process_response(session, '{"action":"replace_file","path":"new.txt","content":"new"}')
         (self.root / ".gitignore").write_text("new.txt\n")
@@ -663,6 +673,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(reloaded.pending_commands[0].status, "interrupted")
         self.assertIn("outcome is unknown", reloaded.prompt)
         self.assertIn("may still be running", reloaded.prompt)
+        self.assertNotIn("relay", reloaded.prompt.casefold())
 
     def test_command_start_error_is_recorded_as_failure(self) -> None:
         session = self.harness.start(str(self.root), "Run tests")
