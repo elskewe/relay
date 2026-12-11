@@ -427,6 +427,18 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("notes.txt", messages[0]["content"])
         self.assertIn("Search results for 'NEEDLE' in src", session.prompt)
 
+    def test_search_files_skips_non_utf8_files(self) -> None:
+        (self.root / "binary.txt").write_bytes(b"\xff")
+        session = self.harness.start(str(self.root), "Find a symbol")
+
+        messages = self.harness.process_response(
+            session,
+            json.dumps({"action": "search_files", "query": "needle"}),
+        )
+
+        self.assertEqual(messages[0]["type"], "search")
+        self.assertIn("binary.txt: File is not UTF-8 text: binary.txt", messages[0]["content"])
+
     def test_search_files_searches_beyond_many_candidate_files(self) -> None:
         files = [f"z/file_{index:04}.txt" for index in range(2100)] + ["z/zz_late.txt"]
         (self.root / "z").mkdir()

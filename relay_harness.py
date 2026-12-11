@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 import threading
@@ -162,13 +163,15 @@ def review_requests(repo: Path, commit: str, action: dict[str, Any]) -> list[dic
     return results
 
 
-def safe_repo_path(repo: Path, value: str) -> Path:
+def safe_repo_path(repo: Path, value: str, repo_root: Path | None = None) -> Path:
     if not value or "\x00" in value:
         raise RelayError("Invalid empty or NUL-containing path.")
     requested = repo / value
     candidate = requested.resolve()
+    if repo_root is None:
+        repo_root = repo.resolve()
     try:
-        relative = candidate.relative_to(repo.resolve())
+        relative = candidate.relative_to(repo_root)
     except ValueError as exc:
         raise RelayError(f"Path escapes the repository: {value}") from exc
     if any(part.casefold().rstrip(" ") == ".git" for part in relative.parts):
@@ -371,7 +374,8 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     base = safe_repo_path(repo, path or ".")
     if not base.exists() or not base.is_dir():
         raise RelayError(f"Search path is not a directory: {path or '.'}")
-    relative_base = base.relative_to(repo.resolve()).as_posix()
+    repo_root = repo.resolve()
+    relative_base = base.relative_to(repo_root).as_posix()
     prefix = "" if relative_base == "." else relative_base + "/"
     pattern = glob.replace("\\", "/")
 
@@ -389,10 +393,11 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
 
     for name in files:
         try:
-            target = safe_repo_path(repo, name)
-            if not target.is_file():
+            target = safe_repo_path(repo, name, repo_root)
+            target_stat = target.stat()
+            if not stat.S_ISREG(target_stat.st_mode):
                 continue
-            size = target.stat().st_size
+            size = target_stat.st_size
         except (OSError, RelayError) as exc:
             skipped_count += 1
             if len(skipped) < 10:
@@ -407,8 +412,13 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
             truncated = True
             break
         try:
-            content = read_text_file(repo, name, max_bytes=SEARCH_MAX_FILE_BYTES)
-        except (OSError, RelayError) as exc:
+            content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            skipped_count += 1
+            if len(skipped) < 10:
+                skipped.append(f"{name}: File is not UTF-8 text: {name}")
+            continue
+        except OSError as exc:
             skipped_count += 1
             if len(skipped) < 10:
                 skipped.append(f"{name}: {exc}")
