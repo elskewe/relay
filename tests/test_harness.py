@@ -15,7 +15,7 @@ from _git_test_support import isolate_git_from_user_config
 
 from local_mcp import ServerConfig
 from relay_harness import (
-    LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, safe_repo_path, tool_summary,
+    LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, file_request_result, safe_repo_path, tool_summary,
 )
 
 
@@ -532,6 +532,132 @@ class HarnessTests(unittest.TestCase):
         reloaded = Harness(self.harness.state_dir).load(session.id)
         self.assertIn(content, reloaded.prompt)
         self.assertIn(content, self.harness.build_prompt(reloaded))
+
+    def test_file_requests_cap_content_and_persist_truncation_notice(self) -> None:
+        session = self.harness.start(str(self.root), "Read a long file")
+        for size in (19_999, 20_000, 20_001):
+            with self.subTest(size=size):
+                content = "\u00e4\n" * 9_999 + "end"[:size - 19_998]
+                (self.root / "hello.txt").write_text(content, encoding="utf-8")
+                result = self.harness.process_response(
+                    session, '{"action":"request_files","paths":["hello.txt"]}',
+                )[0]
+                self.assertEqual(result["content"], content if size <= 20_000 else content[:19_998])
+                self.assertEqual("notice" in result, size > 20_000)
+        self.assertIn("Output truncated", result["notice"])
+        self.assertIn("Lines 1-9999 of 10000.", result["notice"])
+        self.assertNotIn("partial", result["notice"])
+        self.assertNotIn(content, session.prompt)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.prompt, session.prompt)
+        self.assertEqual(reloaded.iterations[-1].request_results[0], result)
+
+    def test_file_requests_preserve_line_endings_when_truncating(self) -> None:
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                first = "x" * (19_999 - len(ending)) + ending
+                result = file_request_result("hello.txt", first + "last")
+                self.assertEqual(result["content"], first)
+                self.assertIn("Lines 1-1 of 2.", result["notice"])
+
+    def test_large_file_requests_truncate_output_and_support_later_ranges(self) -> None:
+        line = "x" * 19_999 + "\n"
+        (self.root / "hello.txt").write_text(line * 101 + "last\n", encoding="utf-8")
+        session = self.harness.start(str(self.root), "Read a large file")
+        results = self.harness.process_response(session, json.dumps([
+            {"action": "request_files", "paths": ["hello.txt"]},
+            {"action": "request_files", "paths": ["hello.txt"], "start_line": 102, "end_line": 102},
+        ]))
+        self.assertEqual(results[0]["content"], line)
+        self.assertIn("Output truncated", results[0]["notice"])
+        self.assertEqual(results[1]["content"], "last\n")
+        self.assertEqual(results[1]["notice"], "Lines 102-102 of 102.")
+
+    def test_file_request_ranges_are_inclusive_and_can_read_past_the_cap(self) -> None:
+        content = "first\n" + "x\n" * 10_000 + "penultimate\nlast"
+        (self.root / "hello.txt").write_text(content, encoding="utf-8")
+        session = self.harness.start(str(self.root), "Read specific lines")
+        for bounds, expected, notice in (
+            ({"start_line": 10_002, "end_line": 10_002}, "penultimate\n", "Lines 10002-10002 of 10003."),
+            ({"start_line": 10_002}, "penultimate\nlast", "Lines 10002-10003 of 10003."),
+            ({"start_line": 10_003, "end_line": 20_000}, "last", "Lines 10003-10003 of 10003."),
+            ({"end_line": 1}, "first\n", "Lines 1-1 of 10003."),
+        ):
+            with self.subTest(bounds=bounds):
+                result = self.harness.process_response(session, json.dumps({
+                    "action": "request_files", "paths": ["hello.txt"], **bounds,
+                }))[0]
+                self.assertEqual(result["content"], expected)
+                self.assertEqual(result["notice"], notice)
+                self.assertIn(notice, session.prompt)
+        result = self.harness.process_response(session, json.dumps({
+            "action": "request_files", "paths": ["hello.txt"], "start_line": 2, "end_line": 10_003,
+        }))[0]
+        self.assertEqual(len(result["content"]), 20_000)
+        self.assertIn("Output truncated", result["notice"])
+
+    def test_file_request_ranges_reject_invalid_bounds_and_handle_empty_files(self) -> None:
+        session = self.harness.start(str(self.root), "Validate ranges")
+        for bounds in (
+            {"start_line": 0}, {"start_line": -1}, {"start_line": True},
+            {"start_line": "1"}, {"start_line": 1.5}, {"start_line": None},
+            {"end_line": False}, {"end_line": 0}, {"end_line": "2"}, {"end_line": None},
+            {"start_line": 2, "end_line": 1}, {"start_line": 2},
+        ):
+            with self.subTest(bounds=bounds):
+                result = self.harness.process_response(session, json.dumps({
+                    "action": "request_files", "paths": ["hello.txt"], **bounds,
+                }))[0]
+                self.assertEqual(result["type"], "error")
+                self.assertIn(result["message"], session.prompt)
+        (self.root / "empty.txt").write_text("", encoding="utf-8")
+        result = self.harness.process_response(session, json.dumps({
+            "action": "request_files", "paths": ["empty.txt"], "end_line": 1,
+        }))[0]
+        self.assertEqual(result["content"], "")
+        self.assertEqual(result["notice"], "Lines 0-0 of 0.")
+
+    def test_ignored_file_approval_preserves_ranges_and_caps_after_reload(self) -> None:
+        (self.root / ".gitignore").write_text("private.txt\n", encoding="utf-8")
+        content = "not requested\n" + "x" * 2_000_001 + "\nlast\n"
+        (self.root / "private.txt").write_text(content, encoding="utf-8")
+        session = self.harness.start(str(self.root), "Request ignored context")
+        result = self.harness.process_response(session, json.dumps({
+            "action": "request_files", "paths": ["private.txt"], "start_line": 2, "end_line": 2,
+        }))[0]
+        self.assertEqual(result["type"], "withheld")
+        self.assertNotIn("not requested", self.harness.session_path(session.id).read_text(encoding="utf-8"))
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.harness.share_ignored_file(reloaded, result["id"])
+        shared = reloaded.iterations[-1].request_results[0]
+        self.assertEqual(shared["content"], "x" * 20_000)
+        self.assertIn("Lines 2-2 of 3.", shared["notice"])
+        self.assertIn("first requested line exceeds the limit and is partial", shared["notice"])
+        self.assertIn("Output truncated", reloaded.prompt)
+        self.assertNotIn("not requested", reloaded.prompt)
+        self.assertNotIn("\nlast\n", reloaded.prompt)
+
+    def test_review_file_requests_apply_ranges_and_caps_to_target_snapshot(self) -> None:
+        (self.root / "hello.txt").write_text("first\n" + "x" * 2_000_001 + "\nlast\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "long file"], check=True)
+        target = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        session = self.harness.start_review(str(self.root), target, target)
+        (self.root / "hello.txt").write_text("checkout differs\n", encoding="utf-8")
+        results = self.harness.process_response(session, json.dumps([
+            {"action": "request_files", "paths": ["hello.txt"]},
+            {"action": "request_files", "paths": ["hello.txt"], "start_line": 3, "end_line": 3},
+            {"action": "request_files", "paths": ["hello.txt"], "start_line": False},
+        ]))
+        self.assertEqual(results[0]["content"], "first\n")
+        self.assertIn("Lines 1-1 of 3.", results[0]["notice"])
+        self.assertIn("Output truncated", results[0]["notice"])
+        self.assertEqual(results[1]["content"], "last\n")
+        self.assertEqual(results[1]["notice"], "Lines 3-3 of 3.")
+        self.assertEqual(results[2]["type"], "error")
+        self.assertNotIn("checkout differs", session.prompt)
 
     def test_existing_session_recovers_requested_files_on_load(self) -> None:
         session = self.harness.start(str(self.root), "Inspect files")

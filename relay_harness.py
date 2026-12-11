@@ -30,6 +30,7 @@ REVIEW_MAX_DIFF_BYTES = 2_000_000
 STRUCTURE_MAX_ENTRIES = 100
 LISTING_MAX_ENTRIES = 1000
 MCP_SUMMARY_MAX_LENGTH = 160
+FILE_MAX_CONTENT_LENGTH = 20_000
 SUMMARY_ABBREVIATIONS = frozenset({
     "e.g", "i.e", "etc", "vs", "cf", "approx", "incl", "esp", "resp", "fig", "no", "dr", "mr", "mrs", "ms", "st",
 })
@@ -134,11 +135,9 @@ def review_requests(repo: Path, commit: str, action: dict[str, Any]) -> list[dic
         if path and not any(name.startswith(prefix) for name in entries):
             raise RelayError(f"Directory does not exist in target commit: {path}")
         return [{"type": "listing", "path": path or ".", "content": format_listing(entries, prefix, recursive)}]
-    paths = action.get("paths")
-    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-        raise RelayError("request_files requires a list of string paths.")
+    request = file_request_arguments(action)
     results = []
-    for value in paths:
+    for value in request.paths:
         try:
             path = review_path(value)
             entry = entries.get(path)
@@ -147,9 +146,6 @@ def review_requests(repo: Path, commit: str, action: dict[str, Any]) -> list[dic
             mode, object_id = entry
             if mode not in ("100644", "100755"):
                 raise RelayError(f"Not a regular file in target commit: {value}")
-            size = int(run_git(repo, "cat-file", "-s", object_id).stdout.strip())
-            if size > 2_000_000:
-                raise RelayError(f"File is too large (> 2000000 bytes): {value}")
             try:
                 result = subprocess.run(
                     ["git", "-C", str(repo), "cat-file", "blob", object_id],
@@ -160,7 +156,7 @@ def review_requests(repo: Path, commit: str, action: dict[str, Any]) -> list[dic
                 content = result.stdout.decode("utf-8")
             except (subprocess.SubprocessError, OSError, UnicodeError) as exc:
                 raise RelayError(f"Could not read UTF-8 text file {value}: {exc}") from exc
-            results.append({"type": "file", "path": path, "content": content})
+            results.append(file_request_result(path, content, request.start_line, request.end_line))
         except RelayError as exc:
             results.append({"type": "error", "message": str(exc)})
     return results
@@ -305,13 +301,13 @@ def repository_overview(repo: Path, max_entries: int = STRUCTURE_MAX_ENTRIES) ->
     return list(render("")), len(top_level)
 
 
-def read_text_file(repo: Path, value: str, max_bytes: int = 2_000_000) -> str:
+def read_text_file(repo: Path, value: str, max_bytes: int | None = None) -> str:
     path = safe_repo_path(repo, value)
     if not path.exists():
         raise RelayError(f"File does not exist: {value}")
     if not path.is_file():
         raise RelayError(f"Path is not a file: {value}")
-    if path.stat().st_size > max_bytes:
+    if max_bytes is not None and path.stat().st_size > max_bytes:
         raise RelayError(f"File is too large (> {max_bytes} bytes): {value}")
     try:
         return path.read_text(encoding="utf-8")
@@ -455,19 +451,77 @@ def search_repository(repo: Path, query: str, path: str = "", glob: str = "") ->
     }
 
 
-def retrieve_files(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+@dataclass(frozen=True)
+class FileRequest:
+    paths: list[str]
+    start_line: int
+    end_line: int | None
+
+
+def file_request_arguments(action: dict[str, Any]) -> FileRequest:
     paths = action.get("paths")
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-        return [{"type": "error", "message": "request_files requires a list of string paths."}]
+        raise RelayError("request_files requires a list of string paths.")
+    for name in ("start_line", "end_line"):
+        if name in action and (type(action[name]) is not int or action[name] < 1):
+            raise RelayError(f"request_files {name} must be a positive integer.")
+    start_line = action.get("start_line", 1)
+    end_line = action.get("end_line")
+    if end_line is not None and end_line < start_line:
+        raise RelayError("request_files end_line must be greater than or equal to start_line.")
+    return FileRequest(paths=paths, start_line=start_line, end_line=end_line)
+
+
+def file_request_result(
+    path: str, content: str, start_line: int = 1, end_line: int | None = None,
+) -> dict[str, str]:
+    lines = content.splitlines(keepends=True)
+    if start_line > max(1, len(lines)):
+        raise RelayError(f"start_line {start_line} is beyond the end of {path} ({len(lines)} lines).")
+    selected = lines[start_line - 1:end_line]
+    included = []
+    length = 0
+    for line in selected:
+        if length + len(line) > FILE_MAX_CONTENT_LENGTH:
+            break
+        included.append(line)
+        length += len(line)
+    truncated = len(included) < len(selected)
+    partial_line = truncated and not included
+    if partial_line:
+        included.append(selected[0][:FILE_MAX_CONTENT_LENGTH])
+    result = {"type": "file", "path": path, "content": "".join(included)}
+    if truncated or start_line != 1 or end_line is not None:
+        last_line = start_line + len(included) - 1 if included else 0
+        result["notice"] = f"Lines {start_line if selected else 0}-{last_line} of {len(lines)}."
+        if truncated:
+            result["notice"] += f" Output truncated to fit the {FILE_MAX_CONTENT_LENGTH}-character limit."
+            if partial_line:
+                result["notice"] += " The first requested line exceeds the limit and is partial."
+            else:
+                result["notice"] += " Request a narrower range with start_line and end_line for more context."
+    return result
+
+
+def retrieve_files(repo: Path, action: dict[str, Any]) -> list[dict[str, str]]:
+    try:
+        request = file_request_arguments(action)
+    except RelayError as exc:
+        return [{"type": "error", "message": str(exc)}]
     results = []
-    for path in paths:
+    for path in request.paths:
         try:
             target = safe_repo_path(repo, path)
             if target.is_file() and git_ignored(repo, target):
-                results.append({"type": "withheld", "path": target.relative_to(repo).as_posix(),
-                                "id": str(uuid.uuid4())})
+                withheld = {"type": "withheld", "path": target.relative_to(repo).as_posix(),
+                            "id": str(uuid.uuid4()), "start_line": str(request.start_line)}
+                if request.end_line is not None:
+                    withheld["end_line"] = str(request.end_line)
+                results.append(withheld)
                 continue
-            results.append({"type": "file", "path": path, "content": read_text_file(repo, path)})
+            results.append(file_request_result(
+                path, read_text_file(repo, path), request.start_line, request.end_line,
+            ))
         except (RelayError, OSError) as exc:
             results.append({"type": "error", "message": str(exc)})
     return results
@@ -989,7 +1043,12 @@ class Harness:
     def action_registry(self) -> dict[str, ActionSpec]:
         return {
             "request_files": ActionSpec(
-                '- Request files: `{"action":"request_files","paths":["src/app.py"]}`',
+                '- Request files: `{"action":"request_files","paths":["src/app.py"]}`. '
+                'Optional inclusive, 1-based start_line/end_line apply to every path, e.g. '
+                '`{"action":"request_files","paths":["src/app.py"],"start_line":100,"end_line":200}`. '
+                f"Each file is capped at {FILE_MAX_CONTENT_LENGTH} characters; "
+                "truncation stops between lines unless the first requested line itself exceeds the limit. "
+                "Request narrower ranges to read more.",
                 request_handler=retrieve_files,
             ),
             "request_listing": ActionSpec(
@@ -1204,6 +1263,7 @@ class Harness:
                 else:
                     context_parts.extend([
                         f"### Requested {result['type']}: {result['path']}",
+                        *([result["notice"]] if result.get("notice") else []),
                         fenced_text(result["content"]),
                         "",
                     ])
@@ -1363,7 +1423,10 @@ class Harness:
                 raise RelayError("This file request has expired or was already approved.")
             path = result["path"]
             content = read_text_file(Path(session.repo), path)
-            results[results.index(result)] = {"type": "file", "path": path, "content": content}
+            results[results.index(result)] = file_request_result(
+                path, content, int(result.get("start_line", "1")),
+                int(result["end_line"]) if "end_line" in result else None,
+            )
             session.prompt = self.build_prompt(session)
             self.save(session)
 

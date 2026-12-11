@@ -571,7 +571,10 @@ class Handler(BaseHTTPRequestHandler):
             for result in latest.request_results:
                 if result["type"] in ("file", "listing", "mcp_schema"):
                     label = "MCP tool schema" if result["type"] == "mcp_schema" else result["type"].capitalize()
-                    message_html += f'<li>{h(label)}: <code>{h(result["path"])}</code> included in the follow-up.</li>'
+                    notice = f' {h(result["notice"])}' if result.get("notice") else ""
+                    message_html += (
+                        f'<li>{h(label)}: <code>{h(result["path"])}</code> included in the follow-up.{notice}</li>'
+                    )
                 elif result["type"] == "error":
                     message_html += f'<li class="error">{h(result["message"])}</li>'
                 elif result["type"] == "withheld":

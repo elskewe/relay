@@ -110,6 +110,16 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("Checkout is aligned.", page)
         self.assertIn("Approved commands use the current checkout", page)
 
+    def test_file_summary_displays_partial_content_notice(self) -> None:
+        notice = "Lines 100-200 of 900. Output truncated at 20000 characters."
+        session = Session(
+            id="test", repo="repo",
+            iterations=[Iteration(number=1, response="", request_results=[{
+                "type": "file", "path": "long.txt", "content": "partial", "notice": notice,
+            }])],
+        )
+        self.assertIn(notice, self.page_for(session))
+
     def test_pending_changes_are_prioritized(self) -> None:
         session = Session(
             id="test", repo="repo", prompt="Awaiting approval",
