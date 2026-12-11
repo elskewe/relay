@@ -458,17 +458,22 @@ class FileRequest:
     end_line: int | None
 
 
+def line_range_arguments(action: dict[str, Any], action_name: str) -> tuple[int, int | None]:
+    for name in ("start_line", "end_line"):
+        if name in action and (type(action[name]) is not int or action[name] < 1):
+            raise RelayError(f"{action_name} {name} must be a positive integer.")
+    start_line = action.get("start_line", 1)
+    end_line = action.get("end_line")
+    if end_line is not None and end_line < start_line:
+        raise RelayError(f"{action_name} end_line must be greater than or equal to start_line.")
+    return start_line, end_line
+
+
 def file_request_arguments(action: dict[str, Any]) -> FileRequest:
     paths = action.get("paths")
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise RelayError("request_files requires a list of string paths.")
-    for name in ("start_line", "end_line"):
-        if name in action and (type(action[name]) is not int or action[name] < 1):
-            raise RelayError(f"request_files {name} must be a positive integer.")
-    start_line = action.get("start_line", 1)
-    end_line = action.get("end_line")
-    if end_line is not None and end_line < start_line:
-        raise RelayError("request_files end_line must be greater than or equal to start_line.")
+    start_line, end_line = line_range_arguments(action, "request_files")
     return FileRequest(paths=paths, start_line=start_line, end_line=end_line)
 
 
@@ -1067,7 +1072,14 @@ class Harness:
                 request_handler=retrieve_search,
             ),
             "replace_file": ActionSpec(
-                '- Replace file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`',
+                '- Replace a whole file: `{"action":"replace_file","path":"src/app.py","content":"complete file text"}`. '
+                'Or replace existing lines: `{"action":"replace_file","path":"src/app.py",'
+                '"start_line":10,"end_line":10,"content":"new line\\n"}`. '
+                'Line numbers are 1-based and inclusive; provide both start_line and end_line. '
+                'Request the current lines first to choose the right range. '
+                'content replaces the entire range; include a final newline when the following line must stay separate. '
+                'To insert text, include the selected lines in content along with the new text. '
+                'Use an empty content string to remove the selected lines.',
                 self._handle_replace_file,
             ),
             "apply_diff": ActionSpec(
@@ -1500,7 +1512,13 @@ class Harness:
             raise RelayError("Change action requires a string path.")
         if not isinstance(content, str):
             raise RelayError("replace_file requires string content.")
-        self.queue_change(session, path, messages, content=content)
+        line_range = None
+        if any(name in action for name in ("start_line", "end_line")):
+            start, end = line_range_arguments(action, "replace_file")
+            if "start_line" not in action or end is None:
+                raise RelayError("replace_file line ranges require both start_line and end_line.")
+            line_range = (start, end)
+        self.queue_change(session, path, messages, content=content, line_range=line_range)
 
     def _handle_apply_diff(
         self, session: Session, action: dict[str, Any], iteration: Iteration, messages: list[dict[str, Any]],
@@ -1533,7 +1551,8 @@ class Harness:
         self.queue_move(session, path, destination, messages)
 
     def queue_change(self, session: Session, path: str, messages: list[dict[str, Any]],
-                     *, content: str = "", diff: str | None = None) -> None:
+                     *, content: str = "", diff: str | None = None,
+                     line_range: tuple[int, int] | None = None) -> None:
         repo = Path(session.repo)
         target = writable_repo_path(repo, path)
         path = target.relative_to(repo).as_posix()
@@ -1544,6 +1563,20 @@ class Harness:
         try:
             before = target.read_bytes() if target.exists() else None
             old_text = before.decode("utf-8") if before is not None else ""
+            if line_range is not None:
+                if before is None:
+                    raise RelayError(f"File does not exist: {path}")
+                start, end = line_range
+                lines = old_text.splitlines(keepends=True)
+                if end > len(lines):
+                    raise RelayError(f"Line range {start}-{end} is beyond the end of {path} ({len(lines)} lines).")
+                # File requests normalize line endings; keep the original style when it is uniform.
+                without_crlf = old_text.replace("\r\n", "")
+                if "\r\n" in old_text and "\r" not in without_crlf and "\n" not in without_crlf:
+                    content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+                elif "\r" in old_text and "\n" not in old_text:
+                    content = content.replace("\r\n", "\n").replace("\n", "\r")
+                content = "".join(lines[:start - 1]) + content + "".join(lines[end:])
             after = content.encode("utf-8") if diff is None else patched_content(path, before, diff)
             new_text = after.decode("utf-8") if after is not None else ""
         except (UnicodeError, OSError) as exc:

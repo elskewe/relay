@@ -377,6 +377,11 @@ class HarnessTests(unittest.TestCase):
                 for field, expected_type in fields.items():
                     self.assertIn(field, examples_by_action[action])
                     self.assertIsInstance(examples_by_action[action][field], expected_type)
+        range_example = examples_by_action["replace_file"]
+        self.assertIsInstance(range_example["start_line"], int)
+        self.assertIsInstance(range_example["end_line"], int)
+        self.assertNotIn("old_content", range_example)
+        self.assertEqual(range_example["content"], "new line\n")
         self.assertNotIn("request_mcp_tools", examples_by_action)
         self.assertNotIn("call_mcp_tool", examples_by_action)
 
@@ -874,6 +879,76 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "goodbye\n")
         self.harness.rollback(session)
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_replace_file_line_range_preserves_other_lines_and_line_endings(self) -> None:
+        for newline in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(newline=newline):
+                target = self.root / "hello.txt"
+                original = newline.join((b"first", b"old", b"last"))
+                target.write_bytes(original)
+                session = self.harness.start(str(self.root), "Edit one line")
+                messages = self.harness.process_response(session, json.dumps({
+                    "action": "replace_file", "path": "hello.txt", "start_line": 2, "end_line": 2,
+                    "content": "new\nextra\n",
+                }))
+                self.assertEqual(messages[0]["type"], "change", messages)
+                self.assertEqual(target.read_bytes(), original)
+                self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+                self.assertEqual(target.read_bytes(), newline.join((b"first", b"new", b"extra", b"last")))
+                self.harness.rollback(session)
+                self.assertEqual(target.read_bytes(), original)
+
+    def test_replace_file_line_range_supports_deletion_and_no_final_newline(self) -> None:
+        target = self.root / "hello.txt"
+        target.write_bytes(b"first\nmiddle\nlast")
+        session = self.harness.start(str(self.root), "Remove last line")
+        messages = self.harness.process_response(session, json.dumps({
+            "action": "replace_file", "path": "hello.txt", "start_line": 2, "end_line": 3,
+            "content": "",
+        }))
+        self.assertEqual(messages[0]["type"], "change", messages)
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertEqual(target.read_bytes(), b"first\n")
+
+    def test_replace_file_line_range_rejects_invalid_input(self) -> None:
+        session = self.harness.start(str(self.root), "Edit one line")
+        original = (self.root / "hello.txt").read_bytes()
+        valid = {
+            "action": "replace_file", "path": "hello.txt", "start_line": 1, "end_line": 1,
+            "content": "changed\n",
+        }
+        cases = (
+            {"start_line": 2, "end_line": 2},
+            {"start_line": 2, "end_line": 1},
+            {"start_line": True},
+            {"end_line": None},
+            {"path": "missing.txt"},
+        )
+        for override in cases:
+            with self.subTest(override=override):
+                messages = self.harness.process_response(session, json.dumps({**valid, **override}))
+                self.assertEqual(messages[0]["type"], "error", messages)
+                self.assertFalse(session.pending_changes)
+        for missing in ("start_line", "end_line"):
+            with self.subTest(missing=missing):
+                action = {key: value for key, value in valid.items() if key != missing}
+                messages = self.harness.process_response(session, json.dumps(action))
+                self.assertEqual(messages[0]["type"], "error", messages)
+                self.assertFalse(session.pending_changes)
+        self.assertEqual((self.root / "hello.txt").read_bytes(), original)
+
+    def test_replace_file_line_range_rejects_stale_preview(self) -> None:
+        target = self.root / "hello.txt"
+        session = self.harness.start(str(self.root), "Edit one line")
+        messages = self.harness.process_response(session, json.dumps({
+            "action": "replace_file", "path": "hello.txt", "start_line": 1, "end_line": 1,
+            "content": "changed\n",
+        }))
+        self.assertEqual(messages[0]["type"], "change", messages)
+        target.write_bytes(b"edited after preview\n")
+        with self.assertRaisesRegex(RelayError, "Outdated"):
+            self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertEqual(target.read_bytes(), b"edited after preview\n")
 
     def test_unified_diff_apply(self) -> None:
         session = self.harness.start(str(self.root), "Patch hello")
