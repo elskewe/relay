@@ -30,7 +30,7 @@ REVIEW_MAX_DIFF_BYTES = 2_000_000
 STRUCTURE_MAX_ENTRIES = 100
 LISTING_MAX_ENTRIES = 1000
 MCP_SUMMARY_MAX_LENGTH = 160
-FILE_MAX_CONTENT_LENGTH = 20_000
+FILE_MAX_CONTENT_LENGTH = 10_000
 SUMMARY_ABBREVIATIONS = frozenset({
     "e.g", "i.e", "etc", "vs", "cf", "approx", "incl", "esp", "resp", "fig", "no", "dr", "mr", "mrs", "ms", "st",
 })
