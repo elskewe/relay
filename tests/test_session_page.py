@@ -204,6 +204,32 @@ class SessionPageTests(unittest.TestCase):
         session.pending_commands[-1].status = "interrupted"
         self.assertIn("1 outcome unknown", self.round_summary_for(session))
 
+    def test_round_approval_button_targets_pending_commands_only(self) -> None:
+        session = Session(
+            id="test", repo="repo",
+            iterations=[Iteration(number=1, response=""), Iteration(number=2, response="")],
+            pending_commands=[
+                CommandProposal(id="old", command="old test", cwd=".", iteration_number=1),
+                CommandProposal(id="first", command="first test", cwd=".", iteration_number=2),
+                CommandProposal(id="done", command="done test", cwd=".", iteration_number=2,
+                                status="executed", result={
+                                    "exit_code": 0, "duration_seconds": 1, "stdout": "", "stderr": "",
+                                }),
+                CommandProposal(id="second", command="second test", cwd=".", iteration_number=2,
+                                status="interrupted"),
+            ],
+        )
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[]):
+            page = self.page_for(session)
+            self.assertIn("Approve and execute all pending commands in this round (1)", page)
+            self.assertIn("Approve and retry", page)
+        elements = PageElements()
+        elements.feed(page)
+        round_forms = [form for form in elements.forms if "round" in form.fields]
+        self.assertEqual([form.fields["round"] for form in round_forms], ["2", "1"])
+        self.assertEqual(sum(form.action == "/execute" for form in elements.forms), 5)
+
     def test_previous_commands_collapse_when_no_longer_actionable(self) -> None:
         result = {"exit_code": 0, "duration_seconds": 1, "stdout": "old output", "stderr": ""}
         old = CommandProposal(id="old", command="old test", cwd=".", iteration_number=1,

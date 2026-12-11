@@ -637,9 +637,22 @@ Its contents will stay out of this follow-up unless you approve.
                 if is_previous:
                     heading = f"Round {number} (previous)" if number is not None else "Earlier commands (round unknown)"
                     round_html = f"<h3>{h(heading)}</h3>"
+                round_key = "unknown" if number is None else str(number)
+                actionable_commands = [
+                    command for command in round_commands
+                    if command.status == "pending"
+                ]
+                if actionable_commands:
+                    round_html += f"""
+<form method="post" action="/execute" class="row command-form" data-command-round="{e(round_key)}">
+  <input type="hidden" name="session" value="{e(sid)}">
+  <input type="hidden" name="round" value="{e(round_key)}">
+  <input class="primary" type="submit" value="Approve and execute all pending commands in this round ({len(actionable_commands)})" {'disabled' if is_running else ''}>
+</form>
+"""
                 for command in round_commands:
                     round_html += f"""
-<section data-command-id="{e(command.id)}" data-command-status="{e(command.status)}">
+<section data-command-id="{e(command.id)}" data-command-round="{e(round_key)}" data-command-status="{e(command.status)}">
 <h4>{h(command.command)}</h4>
 <p>{"MCP server: " + h(command.mcp_server) if command.mcp_server else "Working directory: <code>" + h(command.cwd) + "</code>"}</p>
 <p class="command-status" role="status">{h(command_status_text(command))}</p>
@@ -878,7 +891,17 @@ Its contents will stay out of this follow-up unless you approve.
     submitting = true;
     refreshError.textContent = "";
     actionError.textContent = "";
-    form.closest("[data-command-id]").querySelector(".command-status").textContent = "Starting command...";
+    const commandSection = form.closest("[data-command-id]");
+    if (commandSection) {{
+      commandSection.querySelector(".command-status").textContent = "Starting command...";
+    }} else {{
+      commandPanel.querySelectorAll("[data-command-id]").forEach(section => {{
+        if (section.dataset.commandRound === form.dataset.commandRound
+            && section.dataset.commandStatus === "pending") {{
+          section.querySelector(".command-status").textContent = "Queued for execution...";
+        }}
+      }});
+    }}
     commandPanel.querySelectorAll('input[type="submit"]').forEach(button => button.disabled = true);
     document.getElementById("process-response").disabled = true;
     const copy = document.getElementById("copy-prompt");
@@ -886,10 +909,19 @@ Its contents will stay out of this follow-up unless you approve.
     document.querySelector("#next-step p").textContent = "Starting command. Wait for it to finish before sending the follow-up.";
     startPolling();
     try {{
-      const response = await fetch(form.action, {{method: "POST", body: new URLSearchParams(new FormData(form))}});
-      if (!response.ok) {{
-        const page = new DOMParser().parseFromString(await response.text(), "text/html");
-        throw new Error(page.querySelector(".error pre")?.textContent || "Could not execute command.");
+      const forms = form.dataset.commandRound
+        ? Array.from(commandPanel.querySelectorAll("[data-command-id]"))
+            .filter(section => section.dataset.commandRound === form.dataset.commandRound
+              && section.dataset.commandStatus === "pending")
+            .map(section => section.querySelector("form.command-form"))
+            .filter(Boolean)
+        : [form];
+      for (const commandForm of forms) {{
+        const response = await fetch(commandForm.action, {{method: "POST", body: new URLSearchParams(new FormData(commandForm))}});
+        if (!response.ok) {{
+          const page = new DOMParser().parseFromString(await response.text(), "text/html");
+          throw new Error(page.querySelector(".error pre")?.textContent || "Could not execute command.");
+        }}
       }}
     }} catch (error) {{
       actionError.textContent = "Command request failed: " + error.message + ". Check its status before retrying.";
