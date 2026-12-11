@@ -73,7 +73,7 @@ Malformed batches are rejected without processing any of their actions.
 Supported actions:
 
 - `request_files`: `paths`, optional `start_line` and `end_line` (1-based, inclusive).
-  Responses are capped at 20,000 characters per file with a truncation notice; request narrower ranges to read more.
+  Responses are capped at 10,000 characters per file (`FILE_MAX_CONTENT_LENGTH` in `relay_harness.py`) with a truncation notice; request narrower ranges to read more.
   Truncation preserves whole lines unless the first requested line alone exceeds the limit.
 - `request_listing`: `path`, optional `recursive` (`true` lists every file below `path`, capped at 1000 entries)
 - `search_files`: literal `query`, optional directory `path` and repository-relative `glob` (case-insensitive)

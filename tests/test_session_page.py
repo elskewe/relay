@@ -111,7 +111,7 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("Approved commands use the current checkout", page)
 
     def test_file_summary_displays_partial_content_notice(self) -> None:
-        notice = "Lines 100-200 of 900. Output truncated at 20000 characters."
+        notice = "Lines 100-200 of 900. Output truncated to fit the character limit."
         session = Session(
             id="test", repo="repo",
             iterations=[Iteration(number=1, response="", request_results=[{

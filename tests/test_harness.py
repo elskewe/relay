@@ -15,7 +15,7 @@ from _git_test_support import isolate_git_from_user_config
 
 from local_mcp import ServerConfig
 from relay_harness import (
-    LISTING_MAX_ENTRIES, CommandProposal, Harness, Iteration, RelayError, extract_actions, file_request_result,
+    FILE_MAX_CONTENT_LENGTH, LISTING_MAX_ENTRIES, CommandProposal, Harness, Iteration, RelayError, extract_actions, file_request_result,
     safe_repo_path, tool_summary,
 )
 
@@ -529,7 +529,7 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("5 more entries omitted", lines[-1])
 
     def test_requested_files_and_listings_are_in_persisted_prompt(self) -> None:
-        content = "A" * 13000 + "\n```\nend\n"
+        content = "A" * (FILE_MAX_CONTENT_LENGTH // 2) + "\n```\nend\n"
         (self.root / "hello.txt").write_text(content, encoding="utf-8")
         (self.root / "src").mkdir()
         (self.root / "src" / "module.py").write_text("value = 1\n", encoding="utf-8")
@@ -553,17 +553,19 @@ class HarnessTests(unittest.TestCase):
 
     def test_file_requests_cap_content_and_persist_truncation_notice(self) -> None:
         session = self.harness.start(str(self.root), "Read a long file")
-        for size in (19_999, 20_000, 20_001):
+        complete_lines = FILE_MAX_CONTENT_LENGTH // 2 - 1
+        prefix = "\u00e4\n" * complete_lines
+        for size in (FILE_MAX_CONTENT_LENGTH - 1, FILE_MAX_CONTENT_LENGTH, FILE_MAX_CONTENT_LENGTH + 1):
             with self.subTest(size=size):
-                content = "\u00e4\n" * 9_999 + "end"[:size - 19_998]
+                content = prefix + "end"[:size - len(prefix)]
                 (self.root / "hello.txt").write_text(content, encoding="utf-8")
                 result = self.harness.process_response(
                     session, '{"action":"request_files","paths":["hello.txt"]}',
                 )[0]
-                self.assertEqual(result["content"], content if size <= 20_000 else content[:19_998])
-                self.assertEqual("notice" in result, size > 20_000)
+                self.assertEqual(result["content"], content if size <= FILE_MAX_CONTENT_LENGTH else prefix)
+                self.assertEqual("notice" in result, size > FILE_MAX_CONTENT_LENGTH)
         self.assertIn("Output truncated", result["notice"])
-        self.assertIn("Lines 1-9999 of 10000.", result["notice"])
+        self.assertIn(f"Lines 1-{complete_lines} of {complete_lines + 1}.", result["notice"])
         self.assertNotIn("partial", result["notice"])
         self.assertNotIn(content, session.prompt)
         reloaded = Harness(self.harness.state_dir).load(session.id)
@@ -573,23 +575,25 @@ class HarnessTests(unittest.TestCase):
     def test_file_requests_preserve_line_endings_when_truncating(self) -> None:
         for ending in ("\n", "\r\n", "\r"):
             with self.subTest(ending=repr(ending)):
-                first = "x" * (19_999 - len(ending)) + ending
+                first = "x" * (FILE_MAX_CONTENT_LENGTH - 1 - len(ending)) + ending
                 result = file_request_result("hello.txt", first + "last")
                 self.assertEqual(result["content"], first)
                 self.assertIn("Lines 1-1 of 2.", result["notice"])
 
     def test_large_file_requests_truncate_output_and_support_later_ranges(self) -> None:
-        line = "x" * 19_999 + "\n"
-        (self.root / "hello.txt").write_text(line * 101 + "last\n", encoding="utf-8")
+        line = "x" * (FILE_MAX_CONTENT_LENGTH - 1) + "\n"
+        line_count = 2_000_000 // len(line) + 1
+        last_line = line_count + 1
+        (self.root / "hello.txt").write_text(line * line_count + "last\n", encoding="utf-8")
         session = self.harness.start(str(self.root), "Read a large file")
         results = self.harness.process_response(session, json.dumps([
             {"action": "request_files", "paths": ["hello.txt"]},
-            {"action": "request_files", "paths": ["hello.txt"], "start_line": 102, "end_line": 102},
+            {"action": "request_files", "paths": ["hello.txt"], "start_line": last_line, "end_line": last_line},
         ]))
         self.assertEqual(results[0]["content"], line)
         self.assertIn("Output truncated", results[0]["notice"])
         self.assertEqual(results[1]["content"], "last\n")
-        self.assertEqual(results[1]["notice"], "Lines 102-102 of 102.")
+        self.assertEqual(results[1]["notice"], f"Lines {last_line}-{last_line} of {last_line}.")
 
     def test_file_request_ranges_are_inclusive_and_can_read_past_the_cap(self) -> None:
         content = "first\n" + "x\n" * 10_000 + "penultimate\nlast"
@@ -611,7 +615,7 @@ class HarnessTests(unittest.TestCase):
         result = self.harness.process_response(session, json.dumps({
             "action": "request_files", "paths": ["hello.txt"], "start_line": 2, "end_line": 10_003,
         }))[0]
-        self.assertEqual(len(result["content"]), 20_000)
+        self.assertEqual(len(result["content"]), FILE_MAX_CONTENT_LENGTH)
         self.assertIn("Output truncated", result["notice"])
 
     def test_file_request_ranges_reject_invalid_bounds_and_handle_empty_files(self) -> None:
@@ -648,7 +652,7 @@ class HarnessTests(unittest.TestCase):
         reloaded = Harness(self.harness.state_dir).load(session.id)
         self.harness.share_ignored_file(reloaded, result["id"])
         shared = reloaded.iterations[-1].request_results[0]
-        self.assertEqual(shared["content"], "x" * 20_000)
+        self.assertEqual(shared["content"], "x" * FILE_MAX_CONTENT_LENGTH)
         self.assertIn("Lines 2-2 of 3.", shared["notice"])
         self.assertIn("first requested line exceeds the limit and is partial", shared["notice"])
         self.assertIn("Output truncated", reloaded.prompt)
