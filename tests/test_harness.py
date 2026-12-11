@@ -891,6 +891,50 @@ class HarnessTests(unittest.TestCase):
         self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "patched\n")
 
+    def test_diff_preserves_line_endings_independently_of_git_config(self) -> None:
+        diff = (
+            "--- a/hello.txt\n+++ b/hello.txt\n"
+            "@@ -1,3 +1,3 @@\n first\n-hello\n+patched\n last\n"
+        )
+        for newline, autocrlf in ((b"\n", "true"), (b"\r\n", "false")):
+            with self.subTest(newline=newline, autocrlf=autocrlf):
+                target = self.root / "hello.txt"
+                target.write_bytes(newline.join((b"first", b"hello", b"last", b"")))
+                session = self.harness.start(str(self.root), "Patch hello")
+                with patch.dict(os.environ, {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.autocrlf",
+                    "GIT_CONFIG_VALUE_0": autocrlf,
+                }):
+                    messages = self.harness.process_response(
+                        session, json.dumps({"action": "apply_diff", "path": "hello.txt", "diff": diff})
+                    )
+                self.assertEqual(messages[0]["type"], "change", messages)
+                self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+                self.assertEqual(target.read_bytes(), newline.join((b"first", b"patched", b"last", b"")))
+
+    def test_diff_can_explicitly_change_line_endings(self) -> None:
+        target = self.root / "hello.txt"
+        target.write_bytes(b"hello\r\n")
+        session = self.harness.start(str(self.root), "Change line ending")
+        diff = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\r\n+patched\n"
+        messages = self.harness.process_response(
+            session, json.dumps({"action": "apply_diff", "path": "hello.txt", "diff": diff})
+        )
+        self.assertEqual(messages[0]["type"], "change", messages)
+        self.harness.apply_pending_changes(session, [session.pending_changes[0].id])
+        self.assertEqual(target.read_bytes(), b"patched\n")
+
+    def test_diff_rejects_mismatched_context(self) -> None:
+        session = self.harness.start(str(self.root), "Patch hello")
+        diff = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-wrong\n+patched\n"
+        messages = self.harness.process_response(
+            session, json.dumps({"action": "apply_diff", "path": "hello.txt", "diff": diff})
+        )
+        self.assertEqual(messages[0]["type"], "error")
+        self.assertIn("patch does not apply", messages[0]["message"])
+        self.assertFalse(session.pending_changes)
+
     def test_stale_batch_or_file_does_not_apply_any_changes(self) -> None:
         session = self.harness.start(str(self.root), "Edit two files")
         for path in ("other.txt", "hello.txt"):

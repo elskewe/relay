@@ -679,21 +679,26 @@ def patched_content(path: str, before: bytes | None, diff: str) -> bytes | None:
         target.parent.mkdir(parents=True, exist_ok=True)
         if before is not None:
             target.write_bytes(before)
-        def git_apply(*options: str) -> bytes:
-            result = subprocess.run(
-                ["git", "-C", scratch, "apply", "--no-index", "--recount", *options, "-"],
+        def git_apply(*options: str, autocrlf: bool = False) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                ["git", "-c", f"core.autocrlf={'true' if autocrlf else 'false'}",
+                 "-C", scratch, "apply", "--no-index", "--recount", *options, "-"],
                 input=diff.encode("utf-8"), capture_output=True,
             )
-            if result.returncode:
-                raise RelayError("Invalid unified diff: " + result.stderr.decode("utf-8", "replace").strip())
-            return result.stdout
 
         stats = git_apply("--numstat", "-z")
-        if not re.fullmatch(rb"\d+\t\d+\t" + re.escape(path.encode()) + rb"\x00", stats):
+        if stats.returncode:
+            raise RelayError("Invalid unified diff: " + stats.stderr.decode("utf-8", "replace").strip())
+        if not re.fullmatch(rb"\d+\t\d+\t" + re.escape(path.encode()) + rb"\x00", stats.stdout):
             raise RelayError("A diff must change exactly its declared file. Split multi-file diffs.")
         if re.search(r"^(?:old mode |new mode |(?:new file|deleted file) mode (?!100644)|rename |copy )", diff, re.M):
             raise RelayError("Only regular text file changes are supported, not mode changes, renames or copies.")
-        git_apply()
+        result = git_apply()
+        # Retry LF-formatted patches against uniformly CRLF files without normalizing mixed-ending files.
+        if result.returncode and before and b"\r\n" in before and b"\n" not in before.replace(b"\r\n", b""):
+            result = git_apply(autocrlf=True)
+        if result.returncode:
+            raise RelayError("Invalid unified diff: " + result.stderr.decode("utf-8", "replace").strip())
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise RelayError("A diff must produce a regular text file or delete it.")
         return target.read_bytes() if target.exists() else None
@@ -1066,7 +1071,10 @@ class Harness:
                 self._handle_replace_file,
             ),
             "apply_diff": ActionSpec(
-                '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`',
+                '- Unified diff: `{"action":"apply_diff","path":"src/app.py","diff":"...git-compatible unified diff..."}`. '
+                'Use `--- a/path` and `+++ b/path` headers, numbered `@@ -old,count +new,count @@` hunks '
+                'and matching context lines; escape newlines as `\\n` in JSON. One file per diff. '
+                'For small files, `replace_file` is a simpler alternative.',
                 self._handle_apply_diff,
             ),
             "delete_file": ActionSpec(
