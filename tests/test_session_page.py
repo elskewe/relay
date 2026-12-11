@@ -176,6 +176,25 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("Failed (exit code 2, 3.2s)", page)
         self.assertIn("test failure", page)
 
+    def test_command_can_be_dismissed(self) -> None:
+        command = CommandProposal(
+            id="cmd", command=["tests"], cwd=".", status="executed",
+            result={"exit_code": 0, "duration_seconds": 1, "stdout": "passed", "stderr": ""},
+            iteration_number=1,
+        )
+        session = Session(
+            id="test", repo="repo", prompt="completed",
+            iterations=[Iteration(number=1, response="")], pending_commands=[command],
+        )
+        page = self.page_for(session)
+        self.assertIn('action="/command-dismiss"', page)
+        with patch.object(app.HARNESS, "load", return_value=session), \
+             patch.object(app.HARNESS, "saved_mcp_servers", return_value=[]), \
+             patch.object(app.HARNESS, "save"):
+            updated_page = self.submit_form(page, "/command-dismiss")
+        self.assertNotIn(command, session.pending_commands)
+        self.assertNotIn('data-command-id="cmd"', updated_page)
+
     def test_round_groups_and_current_summary(self) -> None:
         result = {"exit_code": 0, "duration_seconds": 1, "stdout": "", "stderr": ""}
         session = Session(
@@ -330,7 +349,7 @@ class SessionPageTests(unittest.TestCase):
         paths = (
             "/pick-directory", "/pick-executable", "/start", "/start-review", "/response",
             "/share-file", "/apply", "/discard",
-            "/rollback", "/execute", "/reuse", "/mcp-connect", "/mcp-reconnect",
+            "/rollback", "/execute", "/command-dismiss", "/reuse", "/mcp-connect", "/mcp-reconnect",
             "/mcp-disconnect", "/mcp-remove", "/mcp-start-saved", "/mcp-forget",
         )
         for path in paths:

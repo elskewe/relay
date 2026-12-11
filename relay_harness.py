@@ -1753,6 +1753,27 @@ class Harness:
     def command_signature(self, command: str | list[str], cwd: str) -> dict[str, Any]:
         return {"command": command, "cwd": cwd}
 
+    def dismiss_command(self, session: Session, proposal_id: str) -> None:
+        with self.lock:
+            proposal_index = next(
+                (index for index, item in enumerate(session.pending_commands) if item.id == proposal_id),
+                None,
+            )
+            if proposal_index is None:
+                raise RelayError("Command proposal not found.")
+            if session.pending_commands[proposal_index].status in ("running", "interrupted"):
+                raise RelayError("A running or outcome-unknown command cannot be dismissed.")
+
+            proposal = session.pending_commands.pop(proposal_index)
+            previous_prompt = session.prompt
+            session.prompt = self.build_prompt(session)
+            try:
+                self.save(session)
+            except OSError:
+                session.pending_commands.insert(proposal_index, proposal)
+                session.prompt = previous_prompt
+                raise
+
     def execute_command(self, session: Session, proposal_id: str) -> dict[str, Any]:
         with self.lock:
             proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)

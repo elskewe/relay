@@ -15,7 +15,8 @@ from _git_test_support import isolate_git_from_user_config
 
 from local_mcp import ServerConfig
 from relay_harness import (
-    LISTING_MAX_ENTRIES, Harness, RelayError, extract_actions, file_request_result, safe_repo_path, tool_summary,
+    LISTING_MAX_ENTRIES, CommandProposal, Harness, Iteration, RelayError, extract_actions, file_request_result,
+    safe_repo_path, tool_summary,
 )
 
 
@@ -787,6 +788,40 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(command.result["exit_code"], 1)
         self.assertIn("tests ran", session.prompt)
         self.assertIn("failed", session.prompt)
+
+    def test_dismiss_command_persists_without_erasing_recorded_result(self) -> None:
+        result = {"exit_code": 0, "duration_seconds": 1, "stdout": "tests passed", "stderr": ""}
+        session = self.harness.start(str(self.root), "Run tests")
+        session.iterations.append(Iteration(
+            number=1, response="", events=[{
+                "type": "command", "command": ["test-command"], "cwd": ".", "result": result,
+            }],
+        ))
+        command = CommandProposal(
+            id="command", command=["test-command"], cwd=".", status="executed", result=result,
+            iteration_number=1,
+        )
+        session.pending_commands.append(command)
+        session.prompt = self.harness.build_prompt(session)
+        self.harness.save(session)
+
+        self.harness.dismiss_command(session, command.id)
+
+        self.assertNotIn(command, session.pending_commands)
+        self.assertIn("tests passed", session.prompt)
+        reloaded = Harness(self.harness.state_dir).load(session.id)
+        self.assertEqual(reloaded.pending_commands, [])
+        self.assertIn("tests passed", reloaded.prompt)
+
+    def test_unresolved_command_cannot_be_dismissed(self) -> None:
+        for status in ("running", "interrupted"):
+            with self.subTest(status=status):
+                session = self.harness.start(str(self.root), "Run tests")
+                command = CommandProposal(id="command", command=["test-command"], cwd=".", status=status)
+                session.pending_commands.append(command)
+                with self.assertRaisesRegex(RelayError, "outcome-unknown command cannot be dismissed"):
+                    self.harness.dismiss_command(session, command.id)
+                self.assertIn(command, session.pending_commands)
 
     def test_restart_reports_unknown_outcome_for_running_command(self) -> None:
         session = self.harness.start(str(self.root), "Run tests")

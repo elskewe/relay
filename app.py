@@ -386,6 +386,12 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.load(sid)
                 HARNESS.execute_command(session, proposal_id)
                 self.send_redirect("/session?id=" + sid)
+            elif parsed.path == "/command-dismiss":
+                sid = values["session"]
+                proposal_id = values["proposal"]
+                session = HARNESS.load(sid)
+                HARNESS.dismiss_command(session, proposal_id)
+                self.send_redirect("/session?id=" + sid)
             elif parsed.path in ("/mcp-connect", "/mcp-reconnect", "/mcp-disconnect", "/mcp-remove", "/mcp-start-saved", "/mcp-forget"):
                 sid = values["session"]
                 session = HARNESS.load(sid)
@@ -680,6 +686,14 @@ Its contents will stay out of this follow-up unless you approve.
   <input type="hidden" name="session" value="{e(sid)}">
   <input type="hidden" name="proposal" value="{e(command.id)}">
   <input class="primary" type="submit" value="{'Approve and retry' if command.status == 'interrupted' else 'Approve tool call' if command.mcp_server else 'Approve and execute'}" {'disabled' if is_running else ''}>
+</form>
+"""
+                    if command.status not in ("running", "interrupted"):
+                        round_html += f"""
+<form method="post" action="/command-dismiss" class="row">
+  <input type="hidden" name="session" value="{e(sid)}">
+  <input type="hidden" name="proposal" value="{e(command.id)}">
+  <button type="submit">Dismiss</button>
 </form>
 """
                     round_html += "</section>"
