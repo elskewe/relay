@@ -493,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
 </div>
 <div class="card">
   <h2>Review commits</h2>
-  <p>Compare two commit IDs. Approved commands and MCP tools may modify files.</p>
+  <p>Compare base and target branches or commit IDs like a GitHub pull request. Approved commands and MCP tools may modify files.</p>
   <form method="post" action="/start-review">
     <label for="recent-review-repo">Recent folders for review</label>
     <select id="recent-review-repo" data-repo-input="review-repo" {"disabled" if not history else ""}>{history_options}</select>
@@ -504,9 +504,9 @@ class Handler(BaseHTTPRequestHandler):
       <button id="review-browse" type="button" aria-label="Browse review repository">Browse...</button>
     </div>
     <p id="review-picker-error" class="error" role="alert"></p>
-    <label for="base">Base commit ID (older)</label>
+    <label for="base">Base branch or commit ID</label>
     <input id="base" name="base" required>
-    <label for="target">Target commit ID (newer)</label>
+    <label for="target">Target branch or commit ID</label>
     <input id="target" name="target" required>
     <br><br>
     <input class="primary" type="submit" value="Start review">
@@ -761,7 +761,7 @@ Its contents will stay out of this follow-up unless you approve.
     <div class="card">
       <h2>Session</h2>
       <p><strong>Repository:</strong> <code>{h(session.repo)}</code></p>
-      {f'<p><strong>Base:</strong> <code>{h(session.review_base)}</code><br><strong>Target:</strong> <code>{h(session.review_target)}</code></p>' if session.review_target else ''}
+      {f'<p><strong>Merge base:</strong> <code>{h(session.review_base)}</code><br><strong>Target:</strong> <code>{h(session.review_target)}</code></p>' if session.review_target else ''}
       <p><strong>Iterations:</strong> {len(session.iterations)}</p>
       <p><strong>Modified files:</strong> {files_html}</p>
       {f'<details><summary>Task</summary><pre>{h(session.task)}</pre></details>' if not session.review_target else ''}

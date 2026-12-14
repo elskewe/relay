@@ -51,7 +51,8 @@ The folder picker opens on the computer running Relay and requires Python's `tki
 
 ### Review commits
 
-Enter base and target commit IDs under **Review commits**.
+Enter base and target branch names or commit IDs under **Review commits**.
+When branches are used, the diff starts at their newest common ancestor, like a GitHub pull request.
 File requests use the target commit; approved commands run in the current checkout, which may differ.
 MCP tools may also access other locations.
 Diffs over 2 MB are rejected; binary changes and submodule contents cannot be reviewed as text.

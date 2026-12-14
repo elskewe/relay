@@ -79,13 +79,38 @@ def validate_repo(repo_value: str) -> Path:
     return repo
 
 
-def review_commit(repo: Path, value: str) -> str:
-    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", value):
-        raise RelayError("Enter a commit ID (at least 4 hexadecimal characters).")
+def review_ref(repo: Path, value: str) -> str:
+    value = value.strip()
+    if not value or value == "HEAD" or value.startswith("-"):
+        raise RelayError("Enter a base or target branch name, or a commit ID (at least 4 hexadecimal characters).")
+    ref_check = run_git(repo, "check-ref-format", "--branch", value, check=False)
+    if ref_check.returncode:
+        raise RelayError(f"Could not resolve commit ID or branch {value}: invalid branch name.")
+
+    branch_candidates = [f"refs/heads/{value}^{{commit}}", f"refs/remotes/{value}^{{commit}}"]
+    for candidate in branch_candidates:
+        result = run_git(repo, "rev-parse", "--verify", "--end-of-options", candidate, check=False)
+        if not result.returncode:
+            return result.stdout.strip()
+
     result = run_git(repo, "rev-parse", "--verify", "--end-of-options", value + "^{commit}", check=False)
+    if not result.returncode:
+        return result.stdout.strip()
+    raise RelayError(f"Could not resolve commit ID or branch {value}: {result.stderr.strip()}")
+
+
+def review_merge_base(repo: Path, base: str, target: str) -> str:
+    result = run_git(repo, "merge-base", base, target, check=False)
     if result.returncode:
-        raise RelayError(f"Could not resolve commit ID {value}: {result.stderr.strip()}")
-    return result.stdout.strip()
+        diagnostic = result.stderr.strip()
+        message = "Could not determine the newest common ancestor of the base and target."
+        if diagnostic:
+            message += f"\n\nGit reported:\n{diagnostic}"
+        raise RelayError(message)
+    merge_base = result.stdout.strip()
+    if not merge_base:
+        raise RelayError("Could not determine the newest common ancestor of the base and target.")
+    return merge_base
 
 
 def review_checkout_status(repo: Path, target: str) -> str:
@@ -1258,13 +1283,14 @@ class Harness:
     def start_review(self, repo_value: str, base: str, target: str) -> Session:
         selected = validate_repo(repo_value)
         repo = Path(run_git(selected, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
-        base_id = review_commit(repo, base.strip())
-        target_id = review_commit(repo, target.strip())
+        base_id = review_ref(repo, base)
+        target_id = review_ref(repo, target)
+        diff_base_id = review_merge_base(repo, base_id, target_id)
         diff = run_git(repo, "--no-pager", "diff", "--no-ext-diff", "--no-textconv",
-                       "--no-color", "--no-renames", base_id, target_id, "--").stdout
+                       "--no-color", "--no-renames", diff_base_id, target_id, "--").stdout
         if len(diff.encode("utf-8")) > REVIEW_MAX_DIFF_BYTES:
             raise RelayError(f"Review diff exceeds {REVIEW_MAX_DIFF_BYTES} bytes; choose a smaller comparison.")
-        session = Session(id=str(uuid.uuid4()), repo=str(repo), review_base=base_id,
+        session = Session(id=str(uuid.uuid4()), repo=str(repo), review_base=diff_base_id,
                           review_target=target_id, review_diff=diff)
         session.prompt = self.build_prompt(session)
         self.save(session)
@@ -1363,7 +1389,7 @@ class Harness:
             context_parts = [
                 "# Commit review",
                 f"Repository: `{session.repo}`",
-                f"Base commit: `{session.review_base}`",
+                f"Merge-base commit: `{session.review_base}`",
                 f"Target commit: `{session.review_target}`",
                 "Review the changes from base to target for actionable bugs and regressions. "
                 "File and directory requests use the target snapshot. Commands use the current checkout; MCP "

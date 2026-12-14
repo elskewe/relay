@@ -296,6 +296,79 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(result[0]["type"], "error")
         self.assertIn("binary file", result[0]["message"])
 
+    def test_branch_review_uses_newest_common_ancestor(self) -> None:
+        base_branch = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "--abbrev-ref", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        base = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        subprocess.run(["git", "-C", str(self.root), "branch", "feature"], check=True)
+        (self.root / "base.txt").write_text("base change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "base.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "base change"], check=True)
+        base_tip = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "feature"], check=True)
+        (self.root / "feature.txt").write_text("feature change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "feature change"], check=True)
+        feature_tip = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+        session = self.harness.start_review(str(self.root), base_branch, "feature")
+
+        self.assertEqual(session.review_base, base)
+        self.assertEqual(session.review_target, feature_tip)
+        self.assertIn("+feature change", session.review_diff)
+        self.assertNotIn("+base change", session.review_diff)
+        self.assertNotEqual(base_tip, base)
+
+    def test_commit_review_uses_newest_common_ancestor(self) -> None:
+        initial = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        (self.root / "base.txt").write_text("base change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "base.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "base change"], check=True)
+        base_tip = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "-b", "feature", initial], check=True)
+        (self.root / "feature.txt").write_text("feature change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "feature change"], check=True)
+        feature_tip = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+        session = self.harness.start_review(str(self.root), base_tip, feature_tip)
+
+        self.assertEqual(session.review_base, initial)
+        self.assertNotIn("-base change", session.review_diff)
+        self.assertIn("+feature change", session.review_diff)
+
+    def test_hex_like_branch_name_is_resolved_as_a_branch(self) -> None:
+        subprocess.run(["git", "-C", str(self.root), "branch", "deadbeef"], check=True)
+
+        session = self.harness.start_review(str(self.root), "deadbeef", "deadbeef")
+
+        head = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(session.review_base, head)
+        self.assertEqual(session.review_target, head)
+
     def test_commit_review_rejects_oversized_diff(self) -> None:
         base = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
                               check=True, capture_output=True, text=True).stdout.strip()
