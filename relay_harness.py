@@ -1086,6 +1086,14 @@ class Harness:
         return path
 
     def action_registry(self) -> dict[str, ActionSpec]:
+        command_platform = (
+            'For shell syntax, invoke PowerShell explicitly, e.g. '
+            '`["powershell.exe","-NoProfile","-Command","Get-ChildItem | Select-Object -First 5"]`. '
+            "Do not assume `sh` or `bash` is installed."
+            if os.name == "nt" else
+            'For shell syntax, invoke `sh -c` explicitly, e.g. '
+            '`["sh","-c","printf \'%s\\\\n\' *.py | head"]`.'
+        )
         return {
             "request_files": ActionSpec(
                 '- Request files: `{"action":"request_files","paths":["src/app.py"]}`. '
@@ -1143,7 +1151,11 @@ class Harness:
                 requires_mcp=True,
             ),
             "run_command": ActionSpec(
-                '- Propose command: `{"action":"run_command","command":"python -m pytest","cwd":"."}`',
+                '- Propose command: `{"action":"run_command","command":["python","-m","pytest"],"cwd":"."}`. '
+                "Commands are launched directly, without an implicit shell. Prefer a JSON argv array; a string "
+                "is split into arguments and does not interpret shell syntax. For pipes, redirection, shell "
+                "built-ins, variable expansion, or command chaining, invoke the platform's shell explicitly "
+                f"and pass the entire script as one argument. {command_platform}",
                 self._handle_run_command,
             ),
             "complete": ActionSpec(

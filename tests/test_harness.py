@@ -441,7 +441,7 @@ class HarnessTests(unittest.TestCase):
             "apply_diff": {"path": str, "diff": str},
             "delete_file": {"path": str},
             "move_file": {"path": str, "destination": str},
-            "run_command": {"command": (str, list)},
+            "run_command": {"command": list},
             "complete": {"summary": str},
         }
         for action, fields in required_fields.items():
