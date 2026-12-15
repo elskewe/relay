@@ -235,7 +235,8 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("run_command", reloaded.prompt)
         self.harness.process_response(reloaded, '{"action":"request_files","paths":["hello.txt"]}')
         self.assertIn("Review update:", reloaded.prompt)
-        self.assertIn('"action":"run_command"', reloaded.prompt)
+        self.assertIn("file/listing requests use the target commit", reloaded.prompt)
+        self.assertIn("Do not propose file edits", reloaded.prompt)
 
     def test_review_mcp_discovery_and_approved_call(self) -> None:
         target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],

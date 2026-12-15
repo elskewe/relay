@@ -1352,8 +1352,6 @@ class Harness:
                     if "review_checkout" in result:
                         context_parts.extend([
                             "Checkout state immediately before execution: " + result["review_checkout"],
-                            "Commands use the current checkout; MCP tools may also access other locations. "
-                            "Ignored files, external dependencies, or subsequent changes may affect results.",
                             "",
                         ])
                     if "mcp_result" in result:
@@ -1387,11 +1385,9 @@ class Harness:
                 context_parts.extend(["A command's outcome is unknown after restart; it may still be running.", ""])
             if session.review_target and context_parts:
                 context_parts[:0] = [
-                    "Review update: file and listing requests use the target commit. "
-                    "You may propose commands, subject to approval, using "
-                    '`{"action":"run_command","command":"python -m unittest","cwd":"."}`. '
-                    "Commands use the current checkout; MCP tools may also access other locations. "
-                    "Do not propose file-edit actions or assume execution results validate the target.",
+                    "Review update: file/listing requests use the target commit. "
+                    "Commands and MCP tools use the current checkout/environment and do not validate the target.",
+                    "Do not propose file edits.",
                     "",
                 ]
             return "\n".join(context_parts).strip()
