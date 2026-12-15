@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from local_mcp import PRESETS
-from relay_harness import CommandProposal, Harness, RelayError, Session, review_checkout_status
+from relay_harness import (
+    CommandProposal, Harness, RelayError, ReviewCheckoutRequired, Session, review_checkout_status,
+)
 
 
 DEFAULT_REPO = str(Path.cwd())
@@ -355,7 +357,16 @@ class Handler(BaseHTTPRequestHandler):
                 session = HARNESS.start(values.get("repo", ""), values.get("task", ""))
                 self.send_redirect("/session?id=" + session.id)
             elif parsed.path == "/start-review":
-                session = HARNESS.start_review(values.get("repo", ""), values.get("base", ""), values.get("target", ""))
+                try:
+                    session = HARNESS.start_review(
+                        values.get("repo", ""),
+                        values.get("base", ""),
+                        values.get("target", ""),
+                        checkout_confirmed=values.get("checkout_confirmed") == "yes",
+                    )
+                except ReviewCheckoutRequired as checkout:
+                    self.render_review_checkout_confirmation(checkout)
+                    return
                 self.send_redirect("/session?id=" + session.id)
             elif parsed.path == "/response":
                 sid = values["session"]
@@ -455,6 +466,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
         self.send_json({"path": path})
+
+    def render_review_checkout_confirmation(self, checkout: ReviewCheckoutRequired) -> None:
+        body = f"""
+<div class="card">
+  <h1>Confirm review checkout</h1>
+  <p>Current HEAD <code>{h(checkout.head)}</code> differs from target <code>{h(checkout.target)}</code>.</p>
+  <p>Relay will check out the target in detached HEAD state. Git decides whether local changes can be preserved;
+     if checkout succeeds, preserved changes are included in requested file context.</p>
+  <form method="post" action="/start-review">
+    <input type="hidden" name="repo" value="{e(checkout.repo)}">
+    <input type="hidden" name="base" value="{e(checkout.base)}">
+    <input type="hidden" name="target" value="{e(checkout.target)}">
+    <input type="hidden" name="checkout_confirmed" value="yes">
+    <input class="primary" type="submit" value="Check out target and start review">
+    <a href="/">Cancel</a>
+  </form>
+</div>
+"""
+        self.send_html(body)
 
     def render_index(self) -> None:
         try:
@@ -563,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             status = review_checkout_status(Path(session.repo), session.review_target)
             checkout_html = (
                 '<div class="card"><h2>Review execution context</h2>'
-                '<p>File requests use the target commit. Approved commands use the current checkout. '
+                '<p>File requests and approved commands use the current working tree. '
                 'MCP servers start there, but tools may access other locations. '
                 'Commands and tools can modify files and are not sandboxed.</p>'
                 f'<p role="status">{h(status)}</p>'

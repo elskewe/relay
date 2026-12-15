@@ -108,7 +108,6 @@ class SessionPageTests(unittest.TestCase):
         self.assertIn("def456", page)
         self.assertIn("Local MCP servers", page)
         self.assertIn("Checkout is aligned.", page)
-        self.assertIn("Approved commands use the current checkout", page)
 
     def test_file_summary_displays_partial_content_notice(self) -> None:
         notice = "Lines 100-200 of 900. Output truncated to fit the character limit."

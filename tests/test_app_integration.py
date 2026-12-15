@@ -35,7 +35,7 @@ class AppIntegrationTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join()
 
-    def test_start_review_form_opens_session_with_commit_diff(self) -> None:
+    def test_start_review_confirms_checkout_before_opening_review(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp, "repo")
 
@@ -52,16 +52,23 @@ class AppIntegrationTests(unittest.TestCase):
             (repo / "file.txt").write_text("second\n", encoding="utf-8")
             git("commit", "-qam", "second")
             target = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", base)
+            (repo / "local-only.txt").write_text("local review context\n", encoding="utf-8")
             with patch.object(app, "HARNESS", Harness(Path(temp, "state"))):
                 with urllib.request.urlopen(self.url + "/") as response:
                     index = response.read().decode()
-                page = submit_form(
+                confirmation = submit_form(
                     self.url, index, "/start-review",
                     {"repo": str(repo), "base": base, "target": target},
                 )
+                self.assertIn("Confirm review checkout", confirmation)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                page = submit_form(self.url, confirmation, "/start-review")
         self.assertIn("-first", page)
         self.assertIn("+second", page)
-        self.assertIn("Checkout HEAD matches the target", page)
+        self.assertIn("tracked or untracked changes are present", page)
+        self.assertIn("Local checkout changes", page)
+        self.assertIn("Added: local-only.txt", page)
 
     def test_ignored_file_requires_a_fresh_approval_for_each_request(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
