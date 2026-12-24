@@ -1308,89 +1308,91 @@ class Harness:
         self.remember_repository(session.repo)
         return session
 
+    def _build_iteration_prompt(self, session: Session) -> str:
+        iteration = session.iterations[-1]
+        context_parts: list[str] = list(session.mcp_updates)
+        for result in iteration.request_results:
+            if result.get("recovered"):
+                context_parts.extend(["Requested content recovered from the current repository state.", ""])
+            if result["type"] == "mcp_schema":
+                context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
+            elif result["type"] == "search":
+                context_parts.extend([
+                    f"### Search results for {result['query']!r} in {result['path']}",
+                    fenced_text(result["content"]),
+                    "",
+                ])
+            elif result["type"] == "error":
+                context_parts.extend([f"File or listing request failed: {result['message']}", ""])
+            elif result["type"] == "withheld":
+                context_parts.extend([f"Git-ignored file withheld: {result['path']}", ""])
+            else:
+                context_parts.extend([
+                    f"### Requested {result['type']}: {result['path']}",
+                    *([result["notice"]] if result.get("notice") else []),
+                    fenced_text(result["content"]),
+                    "",
+                ])
+        for error in iteration.errors:
+            context_parts.extend([f"Action could not be processed: {error}", ""])
+        for event in iteration.events:
+            if event["type"] == "discarded":
+                context_parts.extend(["The user discarded the pending change proposals.", ""])
+            elif event["type"] in ("applied", "rollback", "current_files"):
+                label = {
+                    "applied": "Approved changes applied",
+                    "rollback": "Changes rolled back",
+                    "current_files": "Previously modified files currently recorded",
+                }[event["type"]]
+                context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
+            elif event["type"] == "command":
+                result = event["result"]
+                if "review_checkout" in result:
+                    context_parts.extend([
+                        "Checkout state immediately before execution: " + result["review_checkout"],
+                        "",
+                    ])
+                if "mcp_result" in result:
+                    context_parts.extend([
+                        f"### MCP result: {event['command']}",
+                        f"Duration: {result['duration_seconds']} seconds",
+                        fenced_text(json.dumps(result["mcp_result"], ensure_ascii=False, indent=2), "json"),
+                        "",
+                    ])
+                    continue
+                label = "Previously recorded command result" if event.get("recovered") else "Command result"
+                context_parts.extend([
+                    f"### {label}",
+                    f"Command: {event['command']}",
+                    f"Working directory: {event['cwd']}",
+                    f"Exit code: {result['exit_code']}",
+                    f"Duration: {result['duration_seconds']} seconds",
+                    "STDOUT:",
+                    fenced_text(result["stdout"][-8000:], "text"),
+                    "STDERR:",
+                    fenced_text(result["stderr"][-8000:], "text"),
+                    "",
+                ])
+        if session.pending_changes:
+            context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
+        if any(command.status == "pending" for command in session.pending_commands):
+            context_parts.extend(["Proposed commands are awaiting approval and have not yet been run.", ""])
+        if any(command.status == "running" for command in session.pending_commands):
+            context_parts.extend(["An approved command is still running; its results are not available yet.", ""])
+        if any(command.status == "interrupted" for command in session.pending_commands):
+            context_parts.extend(["A command's outcome is unknown after restart; it may still be running.", ""])
+        if session.review_target and context_parts:
+            context_parts[:0] = [
+                "Review update: file/listing requests read the current working tree, including local changes. "
+                "Commands and MCP tools use this environment and may modify files.",
+                "Do not propose file edits.",
+                "",
+            ]
+        return "\n".join(context_parts).strip()
+
     def build_prompt(self, session: Session) -> str:
         if session.iterations:
-            iteration = session.iterations[-1]
-            context_parts: list[str] = list(session.mcp_updates)
-            for result in iteration.request_results:
-                if result.get("recovered"):
-                    context_parts.extend(["Requested content recovered from the current repository state.", ""])
-                if result["type"] == "mcp_schema":
-                    context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
-                elif result["type"] == "search":
-                    context_parts.extend([
-                        f"### Search results for {result['query']!r} in {result['path']}",
-                        fenced_text(result["content"]),
-                        "",
-                    ])
-                elif result["type"] == "error":
-                    context_parts.extend([f"File or listing request failed: {result['message']}", ""])
-                elif result["type"] == "withheld":
-                    context_parts.extend([f"Git-ignored file withheld: {result['path']}", ""])
-                else:
-                    context_parts.extend([
-                        f"### Requested {result['type']}: {result['path']}",
-                        *([result["notice"]] if result.get("notice") else []),
-                        fenced_text(result["content"]),
-                        "",
-                    ])
-            for error in iteration.errors:
-                context_parts.extend([f"Action could not be processed: {error}", ""])
-            for event in iteration.events:
-                if event["type"] == "discarded":
-                    context_parts.extend(["The user discarded the pending change proposals.", ""])
-                elif event["type"] in ("applied", "rollback", "current_files"):
-                    label = {
-                        "applied": "Approved changes applied",
-                        "rollback": "Changes rolled back",
-                        "current_files": "Previously modified files currently recorded",
-                    }[event["type"]]
-                    context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
-                elif event["type"] == "command":
-                    result = event["result"]
-                    if "review_checkout" in result:
-                        context_parts.extend([
-                            "Checkout state immediately before execution: " + result["review_checkout"],
-                            "",
-                        ])
-                    if "mcp_result" in result:
-                        context_parts.extend([
-                            f"### MCP result: {event['command']}",
-                            f"Duration: {result['duration_seconds']} seconds",
-                            fenced_text(json.dumps(result["mcp_result"], ensure_ascii=False, indent=2), "json"),
-                            "",
-                        ])
-                        continue
-                    label = "Previously recorded command result" if event.get("recovered") else "Command result"
-                    context_parts.extend([
-                        f"### {label}",
-                        f"Command: {event['command']}",
-                        f"Working directory: {event['cwd']}",
-                        f"Exit code: {result['exit_code']}",
-                        f"Duration: {result['duration_seconds']} seconds",
-                        "STDOUT:",
-                        fenced_text(result["stdout"][-8000:], "text"),
-                        "STDERR:",
-                        fenced_text(result["stderr"][-8000:], "text"),
-                        "",
-                    ])
-            if session.pending_changes:
-                context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
-            if any(command.status == "pending" for command in session.pending_commands):
-                context_parts.extend(["Proposed commands are awaiting approval and have not yet been run.", ""])
-            if any(command.status == "running" for command in session.pending_commands):
-                context_parts.extend(["An approved command is still running; its results are not available yet.", ""])
-            if any(command.status == "interrupted" for command in session.pending_commands):
-                context_parts.extend(["A command's outcome is unknown after restart; it may still be running.", ""])
-            if session.review_target and context_parts:
-                context_parts[:0] = [
-                    "Review update: file/listing requests read the current working tree, including local changes. "
-                    "Commands and MCP tools use this environment and may modify files.",
-                    "Do not propose file edits.",
-                    "",
-                ]
-            return "\n".join(context_parts).strip()
-
+            return self._build_iteration_prompt(session)
         if session.review_target:
             action_registry = self.action_registry()
             context_parts = [
