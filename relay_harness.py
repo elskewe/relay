@@ -1316,43 +1316,7 @@ class Harness:
         for error in iteration.errors:
             context_parts.extend([f"Action could not be processed: {error}", ""])
         for event in iteration.events:
-            if event["type"] == "discarded":
-                context_parts.extend(["The user discarded the pending change proposals.", ""])
-            elif event["type"] in ("applied", "rollback", "current_files"):
-                label = {
-                    "applied": "Approved changes applied",
-                    "rollback": "Changes rolled back",
-                    "current_files": "Previously modified files currently recorded",
-                }[event["type"]]
-                context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
-            elif event["type"] == "command":
-                result = event["result"]
-                if "review_checkout" in result:
-                    context_parts.extend([
-                        "Checkout state immediately before execution: " + result["review_checkout"],
-                        "",
-                    ])
-                if "mcp_result" in result:
-                    context_parts.extend([
-                        f"### MCP result: {event['command']}",
-                        f"Duration: {result['duration_seconds']} seconds",
-                        fenced_text(json.dumps(result["mcp_result"], ensure_ascii=False, indent=2), "json"),
-                        "",
-                    ])
-                    continue
-                label = "Previously recorded command result" if event.get("recovered") else "Command result"
-                context_parts.extend([
-                    f"### {label}",
-                    f"Command: {event['command']}",
-                    f"Working directory: {event['cwd']}",
-                    f"Exit code: {result['exit_code']}",
-                    f"Duration: {result['duration_seconds']} seconds",
-                    "STDOUT:",
-                    fenced_text(result["stdout"][-8000:], "text"),
-                    "STDERR:",
-                    fenced_text(result["stderr"][-8000:], "text"),
-                    "",
-                ])
+            self._append_iteration_event_context(context_parts, event)
         if session.pending_changes:
             context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
         command_notices = {
@@ -1393,6 +1357,45 @@ class Harness:
                 f"### Requested {result['type']}: {result['path']}",
                 *([result["notice"]] if result.get("notice") else []),
                 fenced_text(result["content"]),
+                "",
+            ])
+
+    def _append_iteration_event_context(self, context_parts: list[str], event: dict[str, Any]) -> None:
+        if event["type"] == "discarded":
+            context_parts.extend(["The user discarded the pending change proposals.", ""])
+        elif event["type"] in ("applied", "rollback", "current_files"):
+            label = {
+                "applied": "Approved changes applied",
+                "rollback": "Changes rolled back",
+                "current_files": "Previously modified files currently recorded",
+            }[event["type"]]
+            context_parts.extend([f"{label}: {', '.join(event['paths'])}", ""])
+        elif event["type"] == "command":
+            result = event["result"]
+            if "review_checkout" in result:
+                context_parts.extend([
+                    "Checkout state immediately before execution: " + result["review_checkout"],
+                    "",
+                ])
+            if "mcp_result" in result:
+                context_parts.extend([
+                    f"### MCP result: {event['command']}",
+                    f"Duration: {result['duration_seconds']} seconds",
+                    fenced_text(json.dumps(result["mcp_result"], ensure_ascii=False, indent=2), "json"),
+                    "",
+                ])
+                return
+            label = "Previously recorded command result" if event.get("recovered") else "Command result"
+            context_parts.extend([
+                f"### {label}",
+                f"Command: {event['command']}",
+                f"Working directory: {event['cwd']}",
+                f"Exit code: {result['exit_code']}",
+                f"Duration: {result['duration_seconds']} seconds",
+                "STDOUT:",
+                fenced_text(result["stdout"][-8000:], "text"),
+                "STDERR:",
+                fenced_text(result["stderr"][-8000:], "text"),
                 "",
             ])
 
