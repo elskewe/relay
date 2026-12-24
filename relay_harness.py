@@ -1375,12 +1375,15 @@ class Harness:
                 ])
         if session.pending_changes:
             context_parts.extend(["Proposed changes are awaiting approval and have not yet been applied.", ""])
-        if any(command.status == "pending" for command in session.pending_commands):
-            context_parts.extend(["Proposed commands are awaiting approval and have not yet been run.", ""])
-        if any(command.status == "running" for command in session.pending_commands):
-            context_parts.extend(["An approved command is still running; its results are not available yet.", ""])
-        if any(command.status == "interrupted" for command in session.pending_commands):
-            context_parts.extend(["A command's outcome is unknown after restart; it may still be running.", ""])
+        command_notices = {
+            "pending": "Proposed commands are awaiting approval and have not yet been run.",
+            "running": "An approved command is still running; its results are not available yet.",
+            "interrupted": "A command's outcome is unknown after restart; it may still be running.",
+        }
+        statuses = {command.status for command in session.pending_commands}
+        for status, notice in command_notices.items():
+            if status in statuses:
+                context_parts.extend([notice, ""])
         if session.review_target and context_parts:
             context_parts[:0] = [
                 "Review update: file/listing requests read the current working tree, including local changes. "
