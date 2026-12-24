@@ -1312,27 +1312,7 @@ class Harness:
         iteration = session.iterations[-1]
         context_parts: list[str] = list(session.mcp_updates)
         for result in iteration.request_results:
-            if result.get("recovered"):
-                context_parts.extend(["Requested content recovered from the current repository state.", ""])
-            if result["type"] == "mcp_schema":
-                context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
-            elif result["type"] == "search":
-                context_parts.extend([
-                    f"### Search results for {result['query']!r} in {result['path']}",
-                    fenced_text(result["content"]),
-                    "",
-                ])
-            elif result["type"] == "error":
-                context_parts.extend([f"File or listing request failed: {result['message']}", ""])
-            elif result["type"] == "withheld":
-                context_parts.extend([f"Git-ignored file withheld: {result['path']}", ""])
-            else:
-                context_parts.extend([
-                    f"### Requested {result['type']}: {result['path']}",
-                    *([result["notice"]] if result.get("notice") else []),
-                    fenced_text(result["content"]),
-                    "",
-                ])
+            self._append_request_result_context(context_parts, result)
         for error in iteration.errors:
             context_parts.extend([f"Action could not be processed: {error}", ""])
         for event in iteration.events:
@@ -1392,6 +1372,29 @@ class Harness:
                 "",
             ]
         return "\n".join(context_parts).strip()
+
+    def _append_request_result_context(self, context_parts: list[str], result: dict[str, Any]) -> None:
+        if result.get("recovered"):
+            context_parts.extend(["Requested content recovered from the current repository state.", ""])
+        if result["type"] == "mcp_schema":
+            context_parts.extend([f"### MCP tool schema: {result['path']}", fenced_text(result["content"], "json"), ""])
+        elif result["type"] == "search":
+            context_parts.extend([
+                f"### Search results for {result['query']!r} in {result['path']}",
+                fenced_text(result["content"]),
+                "",
+            ])
+        elif result["type"] == "error":
+            context_parts.extend([f"File or listing request failed: {result['message']}", ""])
+        elif result["type"] == "withheld":
+            context_parts.extend([f"Git-ignored file withheld: {result['path']}", ""])
+        else:
+            context_parts.extend([
+                f"### Requested {result['type']}: {result['path']}",
+                *([result["notice"]] if result.get("notice") else []),
+                fenced_text(result["content"]),
+                "",
+            ])
 
     def build_prompt(self, session: Session) -> str:
         if session.iterations:
