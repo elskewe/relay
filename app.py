@@ -101,7 +101,8 @@ def layout(title: str, body: str) -> str:
     * {{ box-sizing:border-box }}
     body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--text); background:var(--bg) }}
     main {{ max-width:1500px; margin:0 auto; padding:20px }}
-    .grid {{ display:grid; grid-template-columns:minmax(260px,360px) 1fr; gap:16px }}
+    .grid {{ display:grid; grid-template-columns:minmax(min(260px,100%),360px) minmax(0,1fr); gap:16px }}
+    .grid > * {{ min-width:0 }}
     .card {{ background:white; border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:16px }}
     input, textarea {{ width:100%; border:1px solid var(--border); border-radius:6px; padding:9px; font:14px ui-monospace,SFMono-Regular,Consolas,monospace }}
     textarea {{ min-height:220px; resize:vertical }}
