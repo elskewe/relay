@@ -1870,81 +1870,108 @@ class Harness:
 
     def execute_command(self, session: Session, proposal_id: str) -> dict[str, Any]:
         with self.lock:
-            proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)
-            if proposal is None:
-                raise RelayError("Command proposal not found.")
-            if any(item.status == "running" for item in session.pending_commands):
-                raise RelayError("A command is already running in this session.")
-            if proposal.status not in ("pending", "interrupted"):
-                raise RelayError("This command has already been executed; queue it again to rerun.")
+            proposal = self._command_to_execute(session, proposal_id)
             cwd = safe_repo_path(Path(session.repo), proposal.cwd)
             if not cwd.exists() or not cwd.is_dir():
                 raise RelayError(f"Command working directory does not exist: {proposal.cwd}")
 
-            connection = None
-            if proposal.mcp_server is not None:
-                if proposal.mcp_tool is None or proposal.mcp_arguments is None:
-                    raise RelayError("MCP proposal is missing its tool or arguments.")
-                tool = self.mcp_tool(session, proposal.mcp_server, proposal.mcp_tool)
-                try:
-                    validate_arguments(tool, proposal.mcp_arguments)
-                except MCPError as exc:
-                    raise RelayError(str(exc)) from exc
-                connection = self.mcp_connections.get((session.id, proposal.mcp_server))
-                if connection is None:
-                    raise RelayError("MCP server connection is unavailable. Reconnect it first.")
-            try:
-                if connection is not None:
-                    argv = [proposal.command] if isinstance(proposal.command, str) else proposal.command
-                elif isinstance(proposal.command, str):
-                    argv = shlex.split(proposal.command, posix=os.name != "nt")
-                else:
-                    argv = proposal.command
-            except ValueError as exc:
-                raise RelayError(f"Invalid command: {exc}") from exc
-            if not argv:
-                raise RelayError("Command is empty.")
+            connection = self._command_connection(session, proposal)
+            argv = self._command_argv(proposal, connection is not None)
             checkout_status = review_checkout_status(Path(session.repo), session.review_target) if session.review_target else ""
-            previous_status = proposal.status
-            previous_approval = proposal.approved
-            previous_prompt = session.prompt
-            proposal.status = "running"
-            proposal.approved = True
-            proposal.started_at = time.time()
-            session.prompt = self.build_prompt(session)
-            try:
-                self.save(session)
-            except OSError:
-                proposal.status = previous_status
-                proposal.approved = previous_approval
-                proposal.started_at = None
-                session.prompt = previous_prompt
-                raise
+            self._mark_command_running(session, proposal)
 
         started = time.monotonic()
         if connection is not None:
-            assert proposal.mcp_tool is not None and proposal.mcp_arguments is not None
-            assert proposal.mcp_server is not None
-            try:
-                mcp_result = connection.call(proposal.mcp_tool, proposal.mcp_arguments)
-                output = {
-                    "exit_code": 1 if mcp_result.get("isError") else 0,
-                    "stdout": "", "stderr": "", "duration_seconds": round(time.monotonic() - started, 3),
-                    "started": True, "mcp_result": mcp_result,
-                }
-            except (MCPError, OSError) as exc:
-                with self.lock:
-                    config = self.mcp_config(session, proposal.mcp_server)
-                    config.status = "disconnected"
-                    config.error = str(exc)
-                output = {
-                    "exit_code": -1, "stdout": "", "stderr": str(exc),
-                    "duration_seconds": round(time.monotonic() - started, 3),
-                    "started": None, "mcp_result": {"isError": True, "error": str(exc), "outcomeUnknown": True},
-                }
-            if session.review_target:
-                output["review_checkout"] = checkout_status
-            return self.finish_command(session, proposal, output)
+            output = self._execute_mcp_command(session, proposal, connection, started)
+        else:
+            output = self._execute_process_command(argv, cwd, started)
+
+        if session.review_target:
+            output["review_checkout"] = checkout_status
+        return self.finish_command(session, proposal, output)
+
+    def _command_to_execute(self, session: Session, proposal_id: str) -> CommandProposal:
+        proposal = next((item for item in session.pending_commands if item.id == proposal_id), None)
+        if proposal is None:
+            raise RelayError("Command proposal not found.")
+        if any(item.status == "running" for item in session.pending_commands):
+            raise RelayError("A command is already running in this session.")
+        if proposal.status not in ("pending", "interrupted"):
+            raise RelayError("This command has already been executed; queue it again to rerun.")
+        return proposal
+
+    def _command_connection(self, session: Session, proposal: CommandProposal) -> LocalMCP | None:
+        if proposal.mcp_server is None:
+            return None
+        if proposal.mcp_tool is None or proposal.mcp_arguments is None:
+            raise RelayError("MCP proposal is missing its tool or arguments.")
+
+        tool = self.mcp_tool(session, proposal.mcp_server, proposal.mcp_tool)
+        try:
+            validate_arguments(tool, proposal.mcp_arguments)
+        except MCPError as exc:
+            raise RelayError(str(exc)) from exc
+
+        connection = self.mcp_connections.get((session.id, proposal.mcp_server))
+        if connection is None:
+            raise RelayError("MCP server connection is unavailable. Reconnect it first.")
+        return connection
+
+    def _command_argv(self, proposal: CommandProposal, is_mcp: bool) -> list[str]:
+        try:
+            if is_mcp:
+                argv = [proposal.command] if isinstance(proposal.command, str) else proposal.command
+            elif isinstance(proposal.command, str):
+                argv = shlex.split(proposal.command, posix=os.name != "nt")
+            else:
+                argv = proposal.command
+        except ValueError as exc:
+            raise RelayError(f"Invalid command: {exc}") from exc
+        if not argv:
+            raise RelayError("Command is empty.")
+        return argv
+
+    def _mark_command_running(self, session: Session, proposal: CommandProposal) -> None:
+        previous_status = proposal.status
+        previous_approval = proposal.approved
+        previous_prompt = session.prompt
+        proposal.status = "running"
+        proposal.approved = True
+        proposal.started_at = time.time()
+        session.prompt = self.build_prompt(session)
+        try:
+            self.save(session)
+        except OSError:
+            proposal.status = previous_status
+            proposal.approved = previous_approval
+            proposal.started_at = None
+            session.prompt = previous_prompt
+            raise
+
+    def _execute_mcp_command(
+        self, session: Session, proposal: CommandProposal, connection: LocalMCP, started: float,
+    ) -> dict[str, Any]:
+        assert proposal.mcp_tool is not None and proposal.mcp_arguments is not None
+        assert proposal.mcp_server is not None
+        try:
+            mcp_result = connection.call(proposal.mcp_tool, proposal.mcp_arguments)
+            return {
+                "exit_code": 1 if mcp_result.get("isError") else 0,
+                "stdout": "", "stderr": "", "duration_seconds": round(time.monotonic() - started, 3),
+                "started": True, "mcp_result": mcp_result,
+            }
+        except (MCPError, OSError) as exc:
+            with self.lock:
+                config = self.mcp_config(session, proposal.mcp_server)
+                config.status = "disconnected"
+                config.error = str(exc)
+            return {
+                "exit_code": -1, "stdout": "", "stderr": str(exc),
+                "duration_seconds": round(time.monotonic() - started, 3),
+                "started": None, "mcp_result": {"isError": True, "error": str(exc), "outcomeUnknown": True},
+            }
+
+    def _execute_process_command(self, argv: list[str], cwd: Path, started: float) -> dict[str, Any]:
         command_started: bool | None = True
         try:
             result = subprocess.run(
@@ -1975,16 +2002,13 @@ class Harness:
             stderr = f"Command execution error: {exc}"
             command_started = None
 
-        output = {
+        return {
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
             "duration_seconds": round(time.monotonic() - started, 3),
             "started": command_started,
         }
-        if session.review_target:
-            output["review_checkout"] = checkout_status
-        return self.finish_command(session, proposal, output)
 
     def finish_command(self, session: Session, proposal: CommandProposal, output: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
