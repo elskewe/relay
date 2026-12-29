@@ -660,11 +660,16 @@ def decode_action_payload(payload: str, *, allow_consecutive: bool = False) -> l
                 raise RelayError("Consecutive JSON action objects must be separated by whitespace. Retry with an array of actions.")
         return values
     if isinstance(value, dict):
-        if "actions" in value and isinstance(value["actions"], list):
-            return [item for item in value["actions"] if isinstance(item, dict)]
-        return [value]
+        if "actions" not in value:
+            return [value]
+        value = value["actions"]
+        if not isinstance(value, list):
+            raise RelayError("The actions field must be an array of action objects.")
     if isinstance(value, list):
-        return [item for item in value if isinstance(item, dict)]
+        for index, item in enumerate(value, start=1):
+            if not isinstance(item, dict):
+                raise RelayError(f"Action {index} in the array must be a JSON object.")
+        return value
     return []
 
 

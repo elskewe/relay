@@ -515,6 +515,16 @@ class HarnessTests(unittest.TestCase):
             session, f'```json\n{first}\n{{"action":\n```'
         )[0]["message"])
 
+    def test_non_object_rejects_entire_action_array(self) -> None:
+        session = self.harness.start(str(self.root), "Process response")
+        batch = [{"action": "request_files", "paths": ["hello.txt"]}, 42]
+        for payload in (batch, {"actions": batch}):
+            messages = self.harness.process_response(session, json.dumps(payload))
+            self.assertEqual(messages[0]["type"], "error")
+            self.assertIn("Action 2", messages[0]["message"])
+            self.assertFalse(session.iterations[-1].actions)
+            self.assertFalse(session.iterations[-1].request_results)
+
     def test_prompt_provides_usable_action_examples(self) -> None:
         session = self.harness.start(str(self.root), "Inspect actions")
         examples_by_action = {}
