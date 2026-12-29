@@ -976,6 +976,20 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("tests ran", session.prompt)
         self.assertIn("failed", session.prompt)
 
+    def test_command_prompt_counts_omitted_characters_per_stream(self) -> None:
+        session = self.harness.start(str(self.root), "Run tests")
+        result = {"exit_code": 0, "duration_seconds": 1, "stdout": "abc" + "x" * 8000, "stderr": "y" * 8000}
+        session.iterations.append(Iteration(
+            number=1, response="", events=[{
+                "type": "command", "command": ["test-command"], "cwd": ".", "result": result,
+            }],
+        ))
+        prompt = self.harness.build_prompt(session)
+        self.assertIn("STDOUT:\n[Omitted 3 characters from the start.]", prompt)
+        self.assertNotIn("abc", prompt)
+        self.assertIn("STDERR:\n```text\n" + "y" * 8000, prompt)
+        self.assertEqual(prompt.count("Omitted"), 1)
+
     def test_dismiss_command_persists_without_erasing_recorded_result(self) -> None:
         result = {"exit_code": 0, "duration_seconds": 1, "stdout": "tests passed", "stderr": ""}
         session = self.harness.start(str(self.root), "Run tests")

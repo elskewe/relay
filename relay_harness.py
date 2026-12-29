@@ -32,6 +32,7 @@ STRUCTURE_MAX_ENTRIES = 100
 LISTING_MAX_ENTRIES = 1000
 MCP_SUMMARY_MAX_LENGTH = 160
 FILE_MAX_CONTENT_LENGTH = 10_000
+COMMAND_OUTPUT_MAX_LENGTH = 8_000
 COMMON_ROUND_INSTRUCTION = (
     "Aim to complete the task in as few interaction rounds as practical. Batch independent "
     "file and context requests, changes, and validation commands when possible; request another "
@@ -1392,12 +1393,15 @@ class Harness:
                 f"Working directory: {event['cwd']}",
                 f"Exit code: {result['exit_code']}",
                 f"Duration: {result['duration_seconds']} seconds",
-                "STDOUT:",
-                fenced_text(result["stdout"][-8000:], "text"),
-                "STDERR:",
-                fenced_text(result["stderr"][-8000:], "text"),
-                "",
             ])
+            for stream in ("stdout", "stderr"):
+                output = result[stream]
+                context_parts.append(f"{stream.upper()}:")
+                omitted = len(output) - COMMAND_OUTPUT_MAX_LENGTH
+                if omitted > 0:
+                    context_parts.append(f"[Omitted {omitted} characters from the start.]")
+                context_parts.append(fenced_text(output[-COMMAND_OUTPUT_MAX_LENGTH:], "text"))
+            context_parts.append("")
 
     def build_prompt(self, session: Session) -> str:
         if session.iterations:
