@@ -737,6 +737,9 @@ class Change:
     base_version: str | None = None
     destination: str = ""
 
+    def involves(self, path: str) -> bool:
+        return Path(self.path) == Path(path) or (self.type == "move" and Path(self.destination) == Path(path))
+
 
 @dataclass
 class CommandProposal:
@@ -1614,7 +1617,7 @@ class Harness:
         repo = Path(session.repo)
         target = writable_repo_path(repo, path)
         path = target.relative_to(repo).as_posix()
-        if any(Path(item.path) == Path(path) for item in session.pending_changes):
+        if any(item.involves(path) for item in session.pending_changes):
             raise RelayError(f"Already awaiting approval: {path}. Apply or discard the current proposal first.")
         if target.exists() and not target.is_file():
             raise RelayError(f"Not a regular file: {path}")
@@ -1650,7 +1653,7 @@ class Harness:
         target = writable_repo_path(repo, path)
         path = target.relative_to(repo).as_posix()
         for item in session.pending_changes:
-            if item.path == path or (item.type == "move" and item.destination == path):
+            if item.involves(path):
                 raise RelayError(f"Already awaiting a change: {path}. Apply or discard the current proposals first.")
         if not target.exists():
             raise RelayError(f"File does not exist: {path}")
@@ -1671,10 +1674,10 @@ class Harness:
         dest = writable_repo_path(repo, destination)
         path = source.relative_to(repo).as_posix()
         destination = dest.relative_to(repo).as_posix()
-        if path == destination:
+        if Path(path) == Path(destination):
             raise RelayError("Source and destination are the same file.")
         for item in session.pending_changes:
-            if item.path in (path, destination) or (item.type == "move" and item.destination in (path, destination)):
+            if item.involves(path) or item.involves(destination):
                 raise RelayError(f"Already awaiting a change involving {path} or {destination}. Apply or discard the current proposals first.")
         if not source.exists() or not source.is_file():
             raise RelayError(f"Source file does not exist: {path}")

@@ -1284,6 +1284,15 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "hello\n")
         self.assertFalse((self.root / "renamed.txt").exists())
 
+    def test_replacement_and_move_cannot_share_destination(self) -> None:
+        move = {"action": "move_file", "path": "hello.txt", "destination": "renamed.txt"}
+        replace = {"action": "replace_file", "path": "renamed.txt", "content": "new"}
+        for actions in ([move, replace], [replace, move]):
+            session = self.harness.start(str(self.root), "Conflicting changes")
+            messages = self.harness.process_response(session, json.dumps(actions))
+            self.assertEqual([item["type"] for item in messages], ["change", "error"])
+            self.assertEqual(len(session.pending_changes), 1)
+
     def test_move_rejects_existing_destination_and_self(self) -> None:
         (self.root / "other.txt").write_text("other\n")
         session = self.harness.start(str(self.root), "Move")
