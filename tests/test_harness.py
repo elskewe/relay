@@ -260,6 +260,28 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(git("rev-parse", "HEAD"), base)
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "local change\n")
 
+    def test_review_checkout_preserves_ignored_file_tracked_by_target(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        private = self.root / "private.txt"
+        (self.root / ".gitignore").write_text("private.txt\n", encoding="utf-8")
+        git("add", ".gitignore")
+        git("commit", "-qm", "ignore private file")
+        base = git("rev-parse", "HEAD")
+        private.write_bytes(b"tracked")
+        git("add", "-f", "private.txt")
+        git("commit", "-qm", "track private file")
+        target = git("rev-parse", "HEAD")
+        git("checkout", "-q", "--detach", base)
+        private.write_bytes(b"local only")
+
+        with self.assertRaisesRegex(RelayError, "private.txt"):
+            self.harness.start_review(str(self.root), base, target, checkout_confirmed=True)
+        self.assertEqual(git("rev-parse", "HEAD"), base)
+        self.assertEqual(private.read_bytes(), b"local only")
+
     def test_review_approved_command_uses_checkout_and_reports_state(self) -> None:
         target = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"],
                                 check=True, capture_output=True, text=True).stdout.strip()

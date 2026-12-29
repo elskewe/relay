@@ -1295,7 +1295,7 @@ class Harness:
         if head != target_id:
             if not checkout_confirmed:
                 raise ReviewCheckoutRequired(repo, base_id, target_id, head)
-            checkout = run_git(repo, "checkout", "--detach", target_id, check=False)
+            checkout = run_git(repo, "checkout", "--detach", "--no-overwrite-ignore", target_id, check=False)
             if checkout.returncode:
                 raise RelayError(checkout.stderr.strip() or checkout.stdout.strip() or "Could not check out the review target.")
             if run_git(repo, "rev-parse", "--verify", "HEAD").stdout.strip() != target_id:

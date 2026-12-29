@@ -54,7 +54,8 @@ The folder picker opens on the computer running Relay and requires Python's `tki
 Enter base and target branch names or commit IDs under **Review commits**.
 When branches are used, the diff starts at their newest common ancestor, like a GitHub pull request.
 If the target differs from the current `HEAD`, Relay asks before checking it out in detached `HEAD` state.
-Git decides whether local changes can be preserved; preserved changes are included in requested file context.
+Git stops the checkout if it would overwrite an ignored file.
+Git decides whether other local changes can be preserved; preserved changes are included in requested file context.
 File requests, approved commands, and MCP servers use the current working tree; MCP tools may access other locations.
 Diffs over 2 MB are rejected; binary changes and submodule contents cannot be reviewed as text.
 
