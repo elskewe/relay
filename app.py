@@ -318,7 +318,24 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8")
         return {key: values[0] for key, values in urllib.parse.parse_qs(raw).items()}
 
+    def check_host(self) -> bool:
+        # Use the bound address, since the browser can supply matching foreign Host and Origin headers.
+        address, port = self.server.server_address
+        names = [address]
+        if address.startswith("127."):
+            names.append("localhost")
+        allowed = [f"{name}:{port}" for name in names]
+        if port == 80:
+            allowed.extend(names)
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) == 1 and hosts[0].lower() in allowed:
+            return True
+        self.send_error(HTTPStatus.FORBIDDEN, "Invalid Host header.")
+        return False
+
     def do_GET(self) -> None:
+        if not self.check_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
             self.render_index()
@@ -344,6 +361,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self.check_host():
+            return
         origin = self.headers.get("Origin")
         if (origin is not None and origin != f"http://{self.headers.get('Host')}") or self.headers.get("Sec-Fetch-Site") == "cross-site":
             self.send_html('<div class="card error">Cross-origin requests are not allowed.</div>', HTTPStatus.FORBIDDEN)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import threading
 import time
 import unittest
@@ -343,6 +344,34 @@ class SessionPageTests(unittest.TestCase):
         self.assertTrue(any("<result>" in text for text in elements.pre_texts))
         command.result["mcp_result"]["outcomeUnknown"] = True
         self.assertIn("Not all command outcomes are known.", self.page_for(session))
+
+    def test_only_local_host_headers_are_accepted(self) -> None:
+        port = self.server.server_port
+        local = f"127.0.0.1:{port}"
+        foreign = f"untrusted.example:{port}"
+        for method, hosts, expected in (
+            ("GET", [local], 200),
+            ("GET", [f"localhost:{port}"], 200),
+            ("GET", [foreign], 403),
+            ("POST", [foreign], 403),
+            ("GET", ["127.0.0.1:0"], 403),
+            ("GET", [], 403),
+            ("GET", [local, foreign], 403),
+        ):
+            with self.subTest(method=method, hosts=hosts):
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    connection.putrequest(method, "/", skip_host=True)
+                    for host in hosts:
+                        connection.putheader("Host", host)
+                    if method == "POST":
+                        connection.putheader("Origin", f"http://{foreign}")
+                    connection.endheaders()
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, expected)
+                    response.read()
+                finally:
+                    connection.close()
 
     def test_cross_origin_state_changing_requests_are_blocked(self) -> None:
         paths = (
