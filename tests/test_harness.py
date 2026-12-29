@@ -189,6 +189,7 @@ class HarnessTests(unittest.TestCase):
         (self.root / "staged-local.txt").write_text("staged review context\n", encoding="utf-8")
         git("add", "staged-local.txt")
         session = self.harness.start_review(str(self.root), base[:8], target[:8])
+        self.assertIn("search_files", session.prompt)
         self.assertIn("-hello", session.prompt)
         self.assertIn("+target content", session.prompt)
         self.assertIn("local-only.txt", session.prompt)
@@ -205,12 +206,15 @@ class HarnessTests(unittest.TestCase):
         results = self.harness.process_response(reloaded, json.dumps([
             {"action": "request_files", "paths": ["hello.txt", "src/new.txt", "../outside", "missing"]},
             {"action": "request_listing", "path": "src"},
+            {"action": "search_files", "query": "worktree content"},
             {"action": "replace_file", "path": "hello.txt", "content": "changed"},
         ]))
         self.assertEqual([item["type"] for item in results],
-                         ["file", "error", "error", "error", "listing", "error"])
+                         ["file", "error", "error", "error", "listing", "search", "error"])
         self.assertEqual(results[0]["content"], "worktree content\n")
         self.assertEqual(results[4]["content"], "(empty)")
+        self.assertIn("hello.txt:1: worktree content", results[5]["content"])
+        self.assertIn("Search results", reloaded.prompt)
         self.assertFalse(reloaded.pending_changes)
         self.assertFalse(reloaded.pending_commands)
         self.assertEqual((self.root / "hello.txt").read_text(encoding="utf-8"), "worktree content\n")

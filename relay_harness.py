@@ -1429,6 +1429,7 @@ class Harness:
                 "Request context using one JSON object or an array in a JSON code block:",
                 action_registry["request_files"].prompt,
                 action_registry["request_listing"].prompt,
+                action_registry["search_files"].prompt,
                 action_registry["run_command"].prompt,
                 'When finished, include your findings in your response and return '
                 '`{"action":"complete","summary":"Review complete"}` in a JSON code block.',
@@ -1532,7 +1533,7 @@ class Harness:
         for action in actions:
             kind = action.get("action")
             if session.review_target and kind not in (
-                "request_files", "request_listing", "run_command",
+                "request_files", "request_listing", "search_files", "run_command",
                 "request_mcp_tools", "call_mcp_tool", "complete",
             ):
                 error = f"Action not available in a findings-only review: {kind}"
